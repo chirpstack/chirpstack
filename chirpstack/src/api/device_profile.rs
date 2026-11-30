@@ -871,9 +871,6 @@ impl DeviceProfileService for DeviceProfile {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("device is missing"))?;
         let device = device_from_api(device)?;
-        device_profile::get_vendor(*device.vendor_id)
-            .await
-            .map_err(|e| e.status())?;
         let device = device_profile::create_device(device)
             .await
             .map_err(|e| e.status())?;
@@ -906,9 +903,6 @@ impl DeviceProfileService for DeviceProfile {
             id: id.into(),
             ..device_from_api(device)?
         };
-        device_profile::get_vendor(*device.vendor_id)
-            .await
-            .map_err(|e| e.status())?;
         device_profile::update_device(device)
             .await
             .map_err(|e| e.status())?;
@@ -950,12 +944,9 @@ impl DeviceProfileService for DeviceProfile {
             }
             None
         } else {
-            let device_id = Uuid::from_str(&req.device_id).map_err(|e| e.status())?;
-            device_profile::get_device(device_id)
-                .await
-                .map_err(|e| e.status())?;
-            Some(device_id)
+            Some(Uuid::from_str(&req.device_id).map_err(|e| e.status())?)
         };
+        validate_catalog_text("firmware_version", &req.firmware_version)?;
         if req.firmware_version.chars().count() > 20 {
             return Err(Status::invalid_argument(
                 "firmware_version must not exceed 20 characters",
@@ -1108,7 +1099,27 @@ impl DeviceProfileService for DeviceProfile {
     }
 }
 
+fn validate_catalog_text(field: &str, value: &str) -> Result<(), Status> {
+    if value.contains('\0') {
+        return Err(Status::invalid_argument(format!(
+            "{field} must not contain null characters"
+        )));
+    }
+    Ok(())
+}
+
+fn catalog_metadata(
+    metadata: &std::collections::HashMap<String, String>,
+) -> Result<fields::KeyValue, Status> {
+    for (key, value) in metadata {
+        validate_catalog_text("metadata key", key)?;
+        validate_catalog_text("metadata value", value)?;
+    }
+    Ok(fields::KeyValue::new(metadata.clone()))
+}
+
 fn vendor_from_api(vendor: &api::DeviceProfileVendor) -> Result<device_profile::Vendor, Status> {
+    validate_catalog_text("vendor name", &vendor.name)?;
     if vendor.name.trim().is_empty() {
         return Err(Status::invalid_argument("vendor name must not be empty"));
     }
@@ -1117,16 +1128,21 @@ fn vendor_from_api(vendor: &api::DeviceProfileVendor) -> Result<device_profile::
             "vendor_id must be 0..65535 (TR005)",
         ));
     }
+    for oui in &vendor.ouis {
+        validate_catalog_text("OUI", oui)?;
+    }
     Ok(device_profile::Vendor {
         name: vendor.name.clone(),
         vendor_id: vendor.vendor_id as i32,
         ouis: fields::StringVec::new(vendor.ouis.iter().cloned().map(Some).collect()),
-        metadata: fields::KeyValue::new(vendor.metadata.clone()),
+        metadata: catalog_metadata(&vendor.metadata)?,
         ..Default::default()
     })
 }
 
 fn device_from_api(device: &api::DeviceProfileDevice) -> Result<device_profile::Device, Status> {
+    validate_catalog_text("device name", &device.name)?;
+    validate_catalog_text("device description", &device.description)?;
     if device.name.trim().is_empty() {
         return Err(Status::invalid_argument("device name must not be empty"));
     }
@@ -1141,7 +1157,7 @@ fn device_from_api(device: &api::DeviceProfileDevice) -> Result<device_profile::
             .into(),
         name: device.name.clone(),
         description: device.description.clone(),
-        metadata: fields::KeyValue::new(device.metadata.clone()),
+        metadata: catalog_metadata(&device.metadata)?,
         ..Default::default()
     })
 }

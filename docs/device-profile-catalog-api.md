@@ -49,8 +49,9 @@ Vendor and model names must be nonblank. A model must refer to an existing
 manufacturer. `vendor.vendor_id` is the numeric LoRa Alliance vendor identifier,
 not the manufacturer's UUID. It must be 0..65535, matching the two-byte VendorID
 in [TR005, section 4.2.4](https://lora-alliance.org/wp-content/uploads/2020/11/TR005_LoRaWAN_Device_Identification_QR_Codes.pdf#page=8).
-Model names are limited to 100 Unicode characters and firmware versions to 20,
-on both PostgreSQL and SQLite.
+Model names are limited to 100 Unicode characters and firmware versions to 20.
+Catalog writes reject embedded null characters with `INVALID_ARGUMENT` on both
+PostgreSQL and SQLite.
 
 The existing `DeleteVendor` and `DeleteDevice` methods return
 `FAILED_PRECONDITION` while any profile is linked to the vendor or model. Unlink
@@ -68,7 +69,9 @@ one profile, across models and vendor UUIDs. Zero is unassigned and
 Assignment changes, model moves between vendors, and vendor numeric-ID changes
 validate only the nonzero keys introduced or moved by that write, within the
 same transaction. An unrelated legacy duplicate does not block a free key or an
-unassigned link. Conflicts on affected keys return `ALREADY_EXISTS`
+unassigned link. Updating firmware or changing a model or vendor UUID while
+retaining the same numeric TR005 key leaves existing assignments intact.
+Conflicts on changed keys return `ALREADY_EXISTS`
 and roll back the complete change, including its timestamp. These PostgreSQL
 mutations explicitly select `READ COMMITTED` before taking a transaction-scoped
 advisory lock across server instances, regardless of the session default;

@@ -38,6 +38,15 @@ async fn lock_catalog(_c: &mut CatalogConnection) -> Result<(), Error> {
     Ok(())
 }
 
+async fn catalog_vendor_id(c: &mut CatalogConnection, id: fields::Uuid) -> Result<i32, Error> {
+    device_profile_vendor::table
+        .find(id)
+        .select(device_profile_vendor::vendor_id)
+        .first(c)
+        .await
+        .map_err(|e| Error::from_diesel(e, id.to_string()))
+}
+
 // Called after a tentative change, within the same locked transaction. Any
 // conflict rolls the change back, including changes to a model or vendor.
 async fn validate_tr005_assignments(
@@ -467,6 +476,21 @@ pub async fn set_repository_link(
     vendor_profile_id: i32,
 ) -> Result<DeviceProfile, Error> {
     let mut c = get_async_db_conn().await?;
+    set_repository_link_on_connection(&mut c, id, device_id, firmware_version, vendor_profile_id)
+        .await
+}
+
+async fn set_repository_link_on_connection(
+    c: &mut CatalogConnection,
+    id: Uuid,
+    device_id: Option<Uuid>,
+    firmware_version: &str,
+    vendor_profile_id: i32,
+) -> Result<DeviceProfile, Error> {
+    let id = fields::Uuid::from(id);
+    let global_profile = device_profile::table
+        .find(id)
+        .filter(device_profile::tenant_id.is_null());
     let dp = write_transaction!(c, DeviceProfile, async |c| {
         lock_catalog(c).await?;
         let vendor_id: Option<i32> = if let Some(device_id) = device_id {
@@ -482,21 +506,41 @@ pub async fn set_repository_link(
         } else {
             None
         };
-        let dp: DeviceProfile = diesel::update(
-            device_profile::table
-                .find(fields::Uuid::from(id))
-                .filter(device_profile::tenant_id.is_null()),
-        )
-        .set((
-            device_profile::updated_at.eq(Utc::now()),
-            device_profile::device_id.eq(device_id.map(fields::Uuid::from)),
-            device_profile::firmware_version.eq(firmware_version),
-            device_profile::vendor_profile_id.eq(vendor_profile_id),
-        ))
-        .get_result(c)
-        .await
-        .map_err(|e| Error::from_diesel(e, id.to_string()))?;
-        if let Some(vendor_id) = vendor_id {
+        let destination = vendor_id.filter(|_| vendor_profile_id != 0);
+        let key_changed = if let Some(vendor_id) = destination {
+            let previous: (Option<i32>, i32) = device_profile::table
+                .left_join(
+                    device_profile_device::table
+                        .on(device_profile::device_id.eq(device_profile_device::id.nullable())),
+                )
+                .left_join(
+                    device_profile_vendor::table
+                        .on(device_profile_device::vendor_id.eq(device_profile_vendor::id)),
+                )
+                .filter(device_profile::id.eq(id))
+                .filter(device_profile::tenant_id.is_null())
+                .select((
+                    device_profile_vendor::vendor_id.nullable(),
+                    device_profile::vendor_profile_id,
+                ))
+                .first(c)
+                .await
+                .map_err(|e| Error::from_diesel(e, id.to_string()))?;
+            previous != (Some(vendor_id), vendor_profile_id)
+        } else {
+            false
+        };
+        let dp: DeviceProfile = diesel::update(global_profile)
+            .set((
+                device_profile::updated_at.eq(Utc::now()),
+                device_profile::device_id.eq(device_id.map(fields::Uuid::from)),
+                device_profile::firmware_version.eq(firmware_version),
+                device_profile::vendor_profile_id.eq(vendor_profile_id),
+            ))
+            .get_result(c)
+            .await
+            .map_err(|e| Error::from_diesel(e, id.to_string()))?;
+        if let Some(vendor_id) = destination.filter(|_| key_changed) {
             validate_tr005_assignments(c, vendor_id, &[vendor_profile_id]).await?;
         }
         Ok(dp)
@@ -849,11 +893,17 @@ pub async fn delete_vendor(id: uuid::Uuid) -> Result<(), Error> {
 }
 
 pub async fn create_device(d: Device) -> Result<Device, Error> {
-    diesel::insert_into(device_profile_device::table)
-        .values(&d)
-        .get_result(&mut get_async_db_conn().await?)
-        .await
-        .map_err(|e| Error::from_diesel(e, d.id.to_string()))
+    let mut c = get_async_db_conn().await?;
+    write_transaction!(c, Device, async |c| {
+        lock_catalog(c).await?;
+        catalog_vendor_id(c, d.vendor_id).await?;
+        diesel::insert_into(device_profile_device::table)
+            .values(&d)
+            .get_result(c)
+            .await
+            .map_err(|e| Error::from_diesel(e, d.id.to_string()))
+    })
+    .await
 }
 
 pub async fn update_device(d: Device) -> Result<Device, Error> {
@@ -865,6 +915,7 @@ pub async fn update_device(d: Device) -> Result<Device, Error> {
             .first(c)
             .await
             .map_err(|e| Error::from_diesel(e, d.id.to_string()))?;
+        let vendor_id = catalog_vendor_id(c, d.vendor_id).await?;
         let updated = diesel::update(device_profile_device::table.find(&d.id))
             .set((
                 device_profile_device::updated_at.eq(Utc::now()),
@@ -876,11 +927,9 @@ pub async fn update_device(d: Device) -> Result<Device, Error> {
             .get_result(c)
             .await
             .map_err(|e| Error::from_diesel(e, d.id.to_string()))?;
-        if previous.vendor_id != d.vendor_id {
-            let vendor: Vendor = device_profile_vendor::table
-                .find(&d.vendor_id)
-                .first(c)
-                .await?;
+        if previous.vendor_id != d.vendor_id
+            && catalog_vendor_id(c, previous.vendor_id).await? != vendor_id
+        {
             let profile_ids: Vec<i32> = device_profile::table
                 .filter(device_profile::device_id.eq(d.id))
                 .filter(device_profile::vendor_profile_id.ne(0))
@@ -888,7 +937,7 @@ pub async fn update_device(d: Device) -> Result<Device, Error> {
                 .distinct()
                 .load(c)
                 .await?;
-            validate_tr005_assignments(c, vendor.vendor_id, &profile_ids).await?;
+            validate_tr005_assignments(c, vendor_id, &profile_ids).await?;
         }
         Ok(updated)
     })
@@ -948,6 +997,112 @@ pub mod test {
     use super::*;
     use crate::storage;
     use crate::test;
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn tr005_writers_use_fresh_snapshots_with_repeatable_read_sessions() {
+        use diesel::sql_types::{BigInt, Integer};
+        use diesel_async::{AsyncConnection, SimpleAsyncConnection};
+
+        #[derive(diesel::QueryableByName)]
+        struct BackendPid {
+            #[diesel(sql_type = Integer)]
+            pid: i32,
+        }
+
+        #[derive(diesel::QueryableByName)]
+        struct Waiting {
+            #[diesel(sql_type = BigInt)]
+            count: i64,
+        }
+
+        let _guard = test::prepare().await;
+        let vendor = create_vendor(Vendor {
+            name: "Concurrent vendor".into(),
+            vendor_id: 123,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let model = create_device(Device {
+            name: "Concurrent model".into(),
+            vendor_id: vendor.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut profiles = Vec::new();
+        for name in ["First writer", "Second writer"] {
+            profiles.push(
+                create(DeviceProfile {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            );
+        }
+
+        // Keep the fixture's DSN and connection options. Set the default only
+        // on the checked-out sessions that will execute the competing writes.
+        let mut gate = get_async_db_conn().await.unwrap();
+        let mut writers = Vec::new();
+        for profile in profiles {
+            let mut conn = get_async_db_conn().await.unwrap();
+            conn.batch_execute("SET default_transaction_isolation TO 'repeatable read'")
+                .await
+                .unwrap();
+            let pid: BackendPid = diesel::sql_query("SELECT pg_backend_pid() AS pid")
+                .get_result(&mut conn)
+                .await
+                .unwrap();
+            writers.push((conn, pid.pid, *profile.id));
+        }
+        let [
+            (mut first_conn, first_pid, first_id),
+            (mut second_conn, second_pid, second_id),
+        ] = writers.try_into().ok().unwrap();
+        let model_id = *model.id;
+
+        // Let both writers reach the lock before either can commit.
+        let (first, second, queued) = gate.transaction::<_, Error, _>(async |gate| {
+            lock_catalog(gate).await?;
+            let first = tokio::spawn(async move {
+                set_repository_link_on_connection(&mut first_conn, first_id, Some(model_id), "1.0", 42).await
+            });
+            let second = tokio::spawn(async move {
+                set_repository_link_on_connection(&mut second_conn, second_id, Some(model_id), "1.0", 42).await
+            });
+            let queued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let waiting: Waiting = diesel::sql_query(
+                        "SELECT count(*) AS count FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND pid IN ($1, $2)",
+                    )
+                    .bind::<Integer, _>(first_pid)
+                    .bind::<Integer, _>(second_pid)
+                    .get_result(gate)
+                    .await?;
+                    if waiting.count == 2 {
+                        return Ok::<_, Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await;
+            Ok((first, second, queued))
+        }).await.unwrap();
+        // The gate transaction releases the lock before the writers are joined.
+        let (first, second) = tokio::join!(first, second);
+        let first = first.unwrap();
+        let second = second.unwrap();
+        queued
+            .expect("both writers must wait on the catalog lock")
+            .unwrap();
+        assert!(matches!(
+            (first, second),
+            (Ok(_), Err(Error::AlreadyExists(_))) | (Err(Error::AlreadyExists(_)), Ok(_))
+        ));
+        get_by_profile_id(123, 42).await.unwrap();
+    }
 
     struct FilterTest<'a> {
         filters: Filters,
