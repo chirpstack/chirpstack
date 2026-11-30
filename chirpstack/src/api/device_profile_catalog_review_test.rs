@@ -597,7 +597,13 @@ async fn catalog_validation_boundaries_and_unicode() {
 async fn concurrent_tr005_writes_have_one_winner() {
     let _guard = test::prepare().await;
     // Three competing operation pairs: link/link, link/model move, link/vendor ID.
-    // TEST_SQLITE_PATH uses a disposable file so SQLite connections share a DB.
+    // The default SQLite fixture shares a temporary file across connections.
+    // Prewarm two connections so neither writer needs to create its connection
+    // while the other completes the transaction.
+    let first_connection = crate::storage::get_async_db_conn().await.unwrap();
+    let second_connection = crate::storage::get_async_db_conn().await.unwrap();
+    drop(first_connection);
+    drop(second_connection);
     for operation in 0..3 {
         let target_id = 1000 + operation * 10;
         let (target_model, target_profile) = fixture(target_id).await;
@@ -669,4 +675,416 @@ async fn concurrent_tr005_writes_have_one_winner() {
             .await
             .unwrap();
     }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn default_sqlite_fixture_shares_and_removes_its_database() {
+    use diesel_async::RunQueryDsl;
+
+    let guard = test::prepare().await;
+    let path = std::path::PathBuf::from(&crate::config::get().sqlite.path);
+    let directory = path.parent().unwrap().to_owned();
+    assert!(path.is_file());
+    let (_, profile) = seed().await;
+    let mut first = crate::storage::get_async_db_conn().await.unwrap();
+    let mut second = crate::storage::get_async_db_conn().await.unwrap();
+    use crate::storage::schema::device_profile as table;
+    use diesel::prelude::*;
+    for conn in [&mut first, &mut second] {
+        let count: i64 = table::table
+            .find(profile.id)
+            .count()
+            .get_result(conn)
+            .await
+            .unwrap();
+        assert_eq!(1, count);
+    }
+    drop(first);
+    drop(second);
+    drop(guard);
+    assert!(
+        !directory.exists(),
+        "the test fixture must remove its temporary DB directory"
+    );
+}
+
+#[tokio::test]
+async fn unrelated_tr005_writes_ignore_legacy_duplicates() {
+    let _guard = test::prepare().await;
+    let auth = admin().await;
+    let service = DeviceProfile::new(validator::RequestValidator::new());
+    let (model, free_profile) = fixture(123).await;
+    let mut legacy = Vec::new();
+    for name in ["Legacy duplicate one", "Legacy duplicate two"] {
+        legacy.push(
+            device_profile::create(device_profile::DeviceProfile {
+                name: name.into(),
+                device_id: Some(model.id),
+                vendor_profile_id: 42,
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        );
+    }
+    service
+        .set_repository_link(request(
+            &auth,
+            api::SetDeviceProfileRepositoryLinkRequest {
+                vendor_profile_id: 43,
+                ..link(&free_profile, &model)
+            },
+        ))
+        .await
+        .unwrap();
+    let unassigned = device_profile::create(device_profile::DeviceProfile {
+        name: "Unassigned variant".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    service
+        .set_repository_link(request(
+            &auth,
+            api::SetDeviceProfileRepositoryLinkRequest {
+                vendor_profile_id: 0,
+                ..link(&unassigned, &model)
+            },
+        ))
+        .await
+        .unwrap();
+
+    let (moved_model, moved_profile) = fixture(456).await;
+    service
+        .set_repository_link(request(
+            &auth,
+            api::SetDeviceProfileRepositoryLinkRequest {
+                vendor_profile_id: 44,
+                ..link(&moved_profile, &moved_model)
+            },
+        ))
+        .await
+        .unwrap();
+    service
+        .update_device(request(
+            &auth,
+            api::UpdateDeviceProfileDeviceRequest {
+                device: Some(api::DeviceProfileDevice {
+                    id: moved_model.id.to_string(),
+                    vendor_id: model.vendor_id.to_string(),
+                    name: moved_model.name.clone(),
+                    ..Default::default()
+                }),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let (renumbered_model, renumbered_profile) = fixture(789).await;
+    service
+        .set_repository_link(request(
+            &auth,
+            api::SetDeviceProfileRepositoryLinkRequest {
+                vendor_profile_id: 45,
+                ..link(&renumbered_profile, &renumbered_model)
+            },
+        ))
+        .await
+        .unwrap();
+    service
+        .update_vendor(request(
+            &auth,
+            api::UpdateDeviceProfileVendorRequest {
+                vendor: Some(api::DeviceProfileVendor {
+                    id: renumbered_model.vendor_id.to_string(),
+                    vendor_id: 123,
+                    name: "Renumbered vendor".into(),
+                    ..Default::default()
+                }),
+            },
+        ))
+        .await
+        .unwrap();
+    for (id, expected) in [
+        (43, free_profile.id),
+        (44, moved_profile.id),
+        (45, renumbered_profile.id),
+    ] {
+        assert_eq!(
+            expected,
+            device_profile::get_by_profile_id(123, id).await.unwrap().id
+        );
+    }
+    assert_eq!(
+        Code::FailedPrecondition,
+        device_profile::get_by_profile_id(123, 42)
+            .await
+            .unwrap_err()
+            .status()
+            .code()
+    );
+    for previous in legacy {
+        assert_eq!(previous, device_profile::get(&previous.id).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn unreadable_legacy_vendor_assignments_require_repair() {
+    let _guard = test::prepare().await;
+    let auth = admin().await;
+    let service = DeviceProfile::new(validator::RequestValidator::new());
+    for (index, vendor_id) in [65536, -1].into_iter().enumerate() {
+        // The unchanged importer / old SQL data can contain IDs outside TR005.
+        let vendor = device_profile::upsert_vendor(device_profile::Vendor {
+            name: "Legacy vendor".into(),
+            vendor_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let model = device_profile::create_device(device_profile::Device {
+            name: "Legacy model".into(),
+            vendor_id: vendor.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let profile = device_profile::create(device_profile::DeviceProfile {
+            name: "Unlinked profile".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            Code::FailedPrecondition,
+            service
+                .set_repository_link(request(&auth, link(&profile, &model)))
+                .await
+                .unwrap_err()
+                .code()
+        );
+        assert_eq!(profile, device_profile::get(&profile.id).await.unwrap());
+        service
+            .set_repository_link(request(
+                &auth,
+                api::SetDeviceProfileRepositoryLinkRequest {
+                    vendor_profile_id: 0,
+                    ..link(&profile, &model)
+                },
+            ))
+            .await
+            .unwrap();
+
+        let (source_model, source_profile) = fixture(200 + index as i32).await;
+        service
+            .set_repository_link(request(&auth, link(&source_profile, &source_model)))
+            .await
+            .unwrap();
+        let model_dto = api::DeviceProfileDevice {
+            id: source_model.id.to_string(),
+            vendor_id: vendor.id.to_string(),
+            name: source_model.name.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            Code::FailedPrecondition,
+            service
+                .update_device(request(
+                    &auth,
+                    api::UpdateDeviceProfileDeviceRequest {
+                        device: Some(model_dto.clone())
+                    }
+                ))
+                .await
+                .unwrap_err()
+                .code()
+        );
+        assert_eq!(
+            source_model,
+            device_profile::get_device(*source_model.id).await.unwrap()
+        );
+        service
+            .set_repository_link(request(
+                &auth,
+                api::SetDeviceProfileRepositoryLinkRequest {
+                    vendor_profile_id: 0,
+                    ..link(&source_profile, &source_model)
+                },
+            ))
+            .await
+            .unwrap();
+        service
+            .update_device(request(
+                &auth,
+                api::UpdateDeviceProfileDeviceRequest {
+                    device: Some(model_dto),
+                },
+            ))
+            .await
+            .unwrap();
+
+        let corrected_id = 1000 + index as u32;
+        service
+            .update_vendor(request(
+                &auth,
+                api::UpdateDeviceProfileVendorRequest {
+                    vendor: Some(api::DeviceProfileVendor {
+                        id: vendor.id.to_string(),
+                        name: vendor.name,
+                        vendor_id: corrected_id,
+                        ..Default::default()
+                    }),
+                },
+            ))
+            .await
+            .unwrap();
+        service
+            .set_repository_link(request(&auth, link(&profile, &model)))
+            .await
+            .unwrap();
+        assert_eq!(
+            profile.id,
+            device_profile::get_by_profile_id(corrected_id as i32, 42)
+                .await
+                .unwrap()
+                .id
+        );
+    }
+}
+
+#[tokio::test]
+async fn moving_a_legacy_profile_with_an_invalid_tr005_id_requires_repair() {
+    let _guard = test::prepare().await;
+    let auth = admin().await;
+    let service = DeviceProfile::new(validator::RequestValidator::new());
+    let (source, _) = fixture(123).await;
+    let (target, _) = fixture(456).await;
+    let profile = device_profile::create(device_profile::DeviceProfile {
+        name: "Invalid legacy profile".into(),
+        device_id: Some(source.id),
+        vendor_profile_id: 65536,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let dto = api::DeviceProfileDevice {
+        id: source.id.to_string(),
+        vendor_id: target.vendor_id.to_string(),
+        name: source.name.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        Code::FailedPrecondition,
+        service
+            .update_device(request(
+                &auth,
+                api::UpdateDeviceProfileDeviceRequest {
+                    device: Some(dto.clone())
+                }
+            ))
+            .await
+            .unwrap_err()
+            .code()
+    );
+    assert_eq!(
+        source,
+        device_profile::get_device(*source.id).await.unwrap()
+    );
+    service
+        .set_repository_link(request(
+            &auth,
+            api::SetDeviceProfileRepositoryLinkRequest {
+                vendor_profile_id: 0,
+                ..link(&profile, &source)
+            },
+        ))
+        .await
+        .unwrap();
+    service
+        .update_device(request(
+            &auth,
+            api::UpdateDeviceProfileDeviceRequest { device: Some(dto) },
+        ))
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn tr005_writers_use_fresh_snapshots_with_repeatable_read_sessions() {
+    use crate::storage::error::Error;
+    use diesel_async::{AsyncConnection, RunQueryDsl, SimpleAsyncConnection};
+
+    #[derive(diesel::QueryableByName)]
+    struct Setting {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        value: String,
+    }
+    #[derive(diesel::QueryableByName)]
+    struct Waiting {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        count: i64,
+    }
+
+    let _guard = test::prepare().await;
+    let mut conf = crate::config::get().as_ref().clone();
+    let mut dsn = url::Url::parse(&conf.postgresql.dsn).unwrap();
+    // PostgreSQL URL parameters need %20, not form encoding's '+' for spaces.
+    let options = urlencoding::encode("-c default_transaction_isolation=repeatable\\ read");
+    let query = match dsn.query() {
+        Some(query) => format!("{query}&options={options}"),
+        None => format!("options={options}"),
+    };
+    dsn.set_query(Some(&query));
+    conf.postgresql.dsn = dsn.to_string();
+    crate::config::set(conf);
+    crate::storage::setup().await.unwrap();
+    let (model, first_profile) = seed().await;
+    let second_profile = device_profile::create(device_profile::DeviceProfile {
+        name: "Competing profile".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut gate = crate::storage::get_async_db_conn().await.unwrap();
+    let setting: Setting =
+        diesel::sql_query("SELECT current_setting('default_transaction_isolation') AS value")
+            .get_result(&mut gate)
+            .await
+            .unwrap();
+    assert_eq!("repeatable read", setting.value);
+
+    // Hold the catalog lock until both writers are waiting. Without an explicit
+    // READ COMMITTED transaction, both would retain their pre-commit snapshots.
+    let (first, second, queued) = gate.transaction::<_, Error, _>(async |gate| {
+        gate.batch_execute("SELECT pg_advisory_xact_lock(7640071201071)").await?;
+        let first = tokio::spawn(async move {
+            device_profile::set_repository_link(*first_profile.id, Some(*model.id), "1.0", 42).await
+        });
+        let second = tokio::spawn(async move {
+            device_profile::set_repository_link(*second_profile.id, Some(*model.id), "1.0", 42).await
+        });
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let waiting: Waiting = diesel::sql_query("SELECT count(*) AS count FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())").get_result(gate).await?;
+                if waiting.count == 2 { return Ok::<_, Error>(()); }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await;
+        Ok((first, second, queued))
+    }).await.unwrap();
+    // The gate transaction has committed and released the lock before joining.
+    let (a, b) = tokio::join!(first, second);
+    let a = a.unwrap();
+    let b = b.unwrap();
+    queued
+        .expect("both writers must wait on the catalog lock")
+        .unwrap();
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(
+        Code::AlreadyExists,
+        a.err().or(b.err()).unwrap().status().code()
+    );
+    device_profile::get_by_profile_id(123, 42).await.unwrap();
 }

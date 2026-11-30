@@ -66,15 +66,28 @@ one profile, across models and vendor UUIDs. Zero is unassigned and
 `FAILED_PRECONDITION` instead of selecting an arbitrary profile.
 
 Assignment changes, model moves between vendors, and vendor numeric-ID changes
-validate uniqueness within a write transaction. Conflicts return `ALREADY_EXISTS`
+validate only the nonzero keys introduced or moved by that write, within the
+same transaction. An unrelated legacy duplicate does not block a free key or an
+unassigned link. Conflicts on affected keys return `ALREADY_EXISTS`
 and roll back the complete change, including its timestamp. These PostgreSQL
-mutations share a transaction-scoped advisory lock across server instances;
+mutations explicitly select `READ COMMITTED` before taking a transaction-scoped
+advisory lock across server instances, regardless of the session default;
 SQLite uses `BEGIN IMMEDIATE`. Catalog deletion uses the same serialization so
 it cannot race a new assignment. These protections do not apply to the unchanged
 importer or direct SQL writes; observe the operating-mode restriction above.
 
 Multiple profiles for the same model, region and firmware are allowed. Give
 variants distinct TR005 identifiers or leave their identifier at zero.
+
+Legacy vendors can contain numeric IDs outside 0..65535. Linking or moving
+nonzero TR005 assignments under such a vendor returns `FAILED_PRECONDITION`,
+because `GetByProfileId` cannot resolve them. Links with profile ID zero remain
+allowed. Read the vendor with `GetVendor`, retain its UUID, name, OUIs and
+metadata, and send it back with `UpdateVendor`, choosing the proper LoRa Alliance
+VendorID within 0..65535. Then assign the nonzero profile IDs. If correction
+would collide with existing keys, explicitly
+clear or change those affected assignments first. Moving a model that contains
+an out-of-range legacy profile ID also requires correcting or clearing that ID.
 
 ## Assign an existing global profile
 
@@ -140,17 +153,14 @@ PostgreSQL must have `pg_trgm` and `hstore` enabled, as in the repository's
 export TEST_POSTGRESQL_DSN='postgres://postgres:<test-password>@127.0.0.1:25432/postgres'
 export TEST_REDIS_URL='redis://127.0.0.1:26379'
 cargo fmt --all --check
-RUST_MIN_STACK=8388608 TZ=UTC cargo test --locked -p chirpstack \
-  --no-default-features --features postgres api::device_profile:: \
-  -- --test-threads=1
-# A SQLite file prefix creates a fresh shared database for each individual test.
-TEST_SQLITE_PATH=/tmp/chirpstack-catalog-tests.sqlite \
-  RUST_MIN_STACK=8388608 TZ=UTC cargo test --locked -p chirpstack \
-  --no-default-features --features sqlite api::device_profile:: \
-  -- --test-threads=1
+DATABASE=postgres make test
+DATABASE=sqlite make test
 ```
 
-The test harness resets the configured database and Redis. The catalog tests
+These are the standard CI test targets, with the default test-thread settings.
+No extra SQLite environment variable is needed: each SQLite test automatically
+gets a shared temporary file, closes the pool and removes the directory on exit.
+The harness resets the configured PostgreSQL database and Redis. The catalog tests
 cover vendor / model writes and reads, changing a model's manufacturer,
 assignment / clearing / repeated assignment, validation and missing records,
 tenant-profile rejection, administrator API keys, rejected identities, and
@@ -158,5 +168,7 @@ preservation of assignments during stale ordinary profile updates. Review
 regressions additionally cover linked deletion with provisioned devices,
 ambiguous legacy IDs, zero / duplicate TR005 identifiers, model and vendor moves,
 read-modify-write preservation, Unicode length / numeric-ID boundaries, and
-concurrent link / model-move / vendor-ID writes. Existing
+concurrent link / model-move / vendor-ID writes, temporary SQLite cleanup,
+queued PostgreSQL writers with `REPEATABLE READ` session defaults, and repairs
+of unrelated duplicate / out-of-range legacy TR005 data. Existing
 profile tests additionally cover global creation and normal tenant updates.

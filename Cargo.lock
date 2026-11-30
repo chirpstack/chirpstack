@@ -758,6 +758,7 @@ dependencies = [
  "sha2 0.11.1",
  "signal-hook",
  "signal-hook-tokio",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-executor-trait 3.1.0",

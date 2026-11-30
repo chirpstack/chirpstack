@@ -24,13 +24,15 @@ type CatalogConnection =
     diesel_async::sync_connection_wrapper::SyncConnectionWrapper<diesel::SqliteConnection>;
 
 // Serialize catalog API writes across server instances. SQLite's write_transaction!
-// uses BEGIN IMMEDIATE instead. Importer writes deliberately remain unchanged;
+// uses BEGIN IMMEDIATE instead. READ COMMITTED must be set before the lock's
+// SELECT takes a snapshot, regardless of the PostgreSQL session default.
+// Importer writes deliberately remain unchanged;
 // API management and repository imports are alternative operating modes.
 async fn lock_catalog(_c: &mut CatalogConnection) -> Result<(), Error> {
     #[cfg(feature = "postgres")]
     diesel_async::SimpleAsyncConnection::batch_execute(
         _c,
-        "SELECT pg_advisory_xact_lock(7640071201071)",
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(7640071201071)",
     )
     .await?;
     Ok(())
@@ -41,7 +43,27 @@ async fn lock_catalog(_c: &mut CatalogConnection) -> Result<(), Error> {
 async fn validate_tr005_assignments(
     c: &mut CatalogConnection,
     vendor_id: i32,
+    profile_ids: &[i32],
 ) -> Result<(), Error> {
+    // Zero does not introduce a TR005 key. Unrelated legacy conflicts must not
+    // prevent linking an unassigned variant or writing a different, free key.
+    if !profile_ids.iter().any(|id| *id != 0) {
+        return Ok(());
+    }
+    if !(0..=u16::MAX as i32).contains(&vendor_id) {
+        return Err(Error::FailedPrecondition(format!(
+            "Legacy vendor_id {vendor_id} is outside 0..65535; correct it with UpdateVendor before assigning nonzero TR005 profile IDs"
+        )));
+    }
+    if profile_ids
+        .iter()
+        .any(|id| !(0..=u16::MAX as i32).contains(id))
+    {
+        return Err(Error::FailedPrecondition(
+            "Correct legacy TR005 profile IDs outside 0..65535 before moving their assignments"
+                .into(),
+        ));
+    }
     let duplicate: Option<i32> = device_profile::table
         .inner_join(
             device_profile_device::table.on(device_profile::device_id
@@ -53,6 +75,7 @@ async fn validate_tr005_assignments(
                 .on(device_profile_device::vendor_id.eq(device_profile_vendor::id)),
         )
         .filter(device_profile_vendor::vendor_id.eq(vendor_id))
+        .filter(device_profile::vendor_profile_id.eq_any(profile_ids))
         .filter(device_profile::vendor_profile_id.ne(0))
         .group_by(device_profile::vendor_profile_id)
         .having(dsl::count_star().gt(1))
@@ -474,7 +497,7 @@ pub async fn set_repository_link(
         .await
         .map_err(|e| Error::from_diesel(e, id.to_string()))?;
         if let Some(vendor_id) = vendor_id {
-            validate_tr005_assignments(c, vendor_id).await?;
+            validate_tr005_assignments(c, vendor_id, &[vendor_profile_id]).await?;
         }
         Ok(dp)
     })
@@ -688,7 +711,19 @@ pub async fn update_vendor(v: Vendor) -> Result<Vendor, Error> {
             .await
             .map_err(|e| Error::from_diesel(e, v.id.to_string()))?;
         if previous.vendor_id != v.vendor_id {
-            validate_tr005_assignments(c, v.vendor_id).await?;
+            let profile_ids: Vec<i32> = device_profile::table
+                .inner_join(
+                    device_profile_device::table.on(device_profile::device_id
+                        .assume_not_null()
+                        .eq(device_profile_device::id)),
+                )
+                .filter(device_profile_device::vendor_id.eq(v.id))
+                .filter(device_profile::vendor_profile_id.ne(0))
+                .select(device_profile::vendor_profile_id)
+                .distinct()
+                .load(c)
+                .await?;
+            validate_tr005_assignments(c, v.vendor_id, &profile_ids).await?;
         }
         Ok(updated)
     })
@@ -846,7 +881,14 @@ pub async fn update_device(d: Device) -> Result<Device, Error> {
                 .find(&d.vendor_id)
                 .first(c)
                 .await?;
-            validate_tr005_assignments(c, vendor.vendor_id).await?;
+            let profile_ids: Vec<i32> = device_profile::table
+                .filter(device_profile::device_id.eq(d.id))
+                .filter(device_profile::vendor_profile_id.ne(0))
+                .select(device_profile::vendor_profile_id)
+                .distinct()
+                .load(c)
+                .await?;
+            validate_tr005_assignments(c, vendor.vendor_id, &profile_ids).await?;
         }
         Ok(updated)
     })
