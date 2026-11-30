@@ -20,6 +20,13 @@ pub type AsyncSqlitePoolConnection = DeadpoolObject<SyncConnectionWrapper<Sqlite
 
 static ASYNC_SQLITE_POOL: LazyLock<RwLock<Option<AsyncSqlitePool>>> =
     LazyLock::new(|| RwLock::new(None));
+
+#[cfg(test)]
+pub(super) fn close_test_pool() {
+    if let Some(pool) = ASYNC_SQLITE_POOL.write().unwrap().take() {
+        pool.close();
+    }
+}
 static STORAGE_SQLITE_CONN_GET: LazyLock<Histogram> = LazyLock::new(|| {
     let histogram = Histogram::new(exponential_buckets(0.001, 2.0, 12));
     prometheus::register(

@@ -289,6 +289,7 @@ impl DeviceProfileService for DeviceProfile {
                 }),
                 device_id: dp.device_id.map(|v| v.to_string()).unwrap_or_default(),
                 firmware_version: dp.firmware_version.clone(),
+                vendor_profile_id: dp.vendor_profile_id as u32,
                 supported_uplink_data_rates: dp
                     .supported_uplink_data_rates
                     .iter()
@@ -316,6 +317,12 @@ impl DeviceProfileService for DeviceProfile {
                 validator::ValidateDeviceProfilesAccess::new(validator::Flag::List, None, true),
             )
             .await?;
+
+        if req.vendor_id > u16::MAX as u32 || req.vendor_profile_id > u16::MAX as u32 {
+            return Err(Status::invalid_argument(
+                "TR005 identifiers must be 0..65535",
+            ));
+        }
 
         let dp =
             device_profile::get_by_profile_id(req.vendor_id as i32, req.vendor_profile_id as i32)
@@ -413,6 +420,7 @@ impl DeviceProfileService for DeviceProfile {
                 }),
                 device_id: dp.device_id.map(|v| v.to_string()).unwrap_or_default(),
                 firmware_version: dp.firmware_version.clone(),
+                vendor_profile_id: dp.vendor_profile_id as u32,
                 supported_uplink_data_rates: dp
                     .supported_uplink_data_rates
                     .iter()
@@ -451,10 +459,8 @@ impl DeviceProfileService for DeviceProfile {
             )
             .await?;
 
-        let existing = device_profile::get(&dp_id).await.map_err(|e| e.status())?;
-
         // update
-        let _ = device_profile::update(device_profile::DeviceProfile {
+        let _ = device_profile::update_preserving_repository_link(device_profile::DeviceProfile {
             id: dp_id.into(),
             name: req_dp.name.clone(),
             description: req_dp.description.clone(),
@@ -570,10 +576,7 @@ impl DeviceProfileService for DeviceProfile {
                     .map(|&v| Some(v as i16))
                     .collect(),
             ),
-            // Vendor-repository fields are not settable via the API; preserve them.
-            device_id: existing.device_id,
-            firmware_version: existing.firmware_version,
-            vendor_profile_id: existing.vendor_profile_id,
+            // Repository link columns are excluded by the storage update.
             ..Default::default()
         })
         .await
@@ -729,6 +732,62 @@ impl DeviceProfileService for DeviceProfile {
         }))
     }
 
+    async fn create_vendor(
+        &self,
+        request: Request<api::CreateDeviceProfileVendorRequest>,
+    ) -> Result<Response<api::CreateDeviceProfileVendorResponse>, Status> {
+        self.validator
+            .validate(
+                request.extensions(),
+                validator::ValidateDeviceProfileVendorsAccess::new(validator::Flag::Create),
+            )
+            .await?;
+        let vendor = request
+            .get_ref()
+            .vendor
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("vendor is missing"))?;
+        let vendor = device_profile::create_vendor(vendor_from_api(vendor)?)
+            .await
+            .map_err(|e| e.status())?;
+        let mut response = Response::new(api::CreateDeviceProfileVendorResponse {
+            id: vendor.id.to_string(),
+        });
+        response
+            .metadata_mut()
+            .insert("x-log-vendor_id", vendor.id.to_string().parse().unwrap());
+        Ok(response)
+    }
+
+    async fn update_vendor(
+        &self,
+        request: Request<api::UpdateDeviceProfileVendorRequest>,
+    ) -> Result<Response<()>, Status> {
+        self.validator
+            .validate(
+                request.extensions(),
+                validator::ValidateDeviceProfileVendorAccess::new(validator::Flag::Update),
+            )
+            .await?;
+        let vendor = request
+            .get_ref()
+            .vendor
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("vendor is missing"))?;
+        let id = Uuid::from_str(&vendor.id).map_err(|e| e.status())?;
+        device_profile::update_vendor(device_profile::Vendor {
+            id: id.into(),
+            ..vendor_from_api(vendor)?
+        })
+        .await
+        .map_err(|e| e.status())?;
+        let mut response = Response::new(());
+        response
+            .metadata_mut()
+            .insert("x-log-vendor_id", id.to_string().parse().unwrap());
+        Ok(response)
+    }
+
     async fn get_vendor(
         &self,
         request: Request<api::GetDeviceProfileVendorRequest>,
@@ -794,6 +853,118 @@ impl DeviceProfileService for DeviceProfile {
             .insert("x-log-vendor_id", req.id.parse().unwrap());
 
         Ok(resp)
+    }
+
+    async fn create_device(
+        &self,
+        request: Request<api::CreateDeviceProfileDeviceRequest>,
+    ) -> Result<Response<api::CreateDeviceProfileDeviceResponse>, Status> {
+        self.validator
+            .validate(
+                request.extensions(),
+                validator::ValidateDeviceProfileDevicesAccess::new(validator::Flag::Create),
+            )
+            .await?;
+        let device = request
+            .get_ref()
+            .device
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("device is missing"))?;
+        let device = device_from_api(device)?;
+        let device = device_profile::create_device(device)
+            .await
+            .map_err(|e| e.status())?;
+        let mut response = Response::new(api::CreateDeviceProfileDeviceResponse {
+            id: device.id.to_string(),
+        });
+        response
+            .metadata_mut()
+            .insert("x-log-device_id", device.id.to_string().parse().unwrap());
+        Ok(response)
+    }
+
+    async fn update_device(
+        &self,
+        request: Request<api::UpdateDeviceProfileDeviceRequest>,
+    ) -> Result<Response<()>, Status> {
+        self.validator
+            .validate(
+                request.extensions(),
+                validator::ValidateDeviceProfileDeviceAccess::new(validator::Flag::Update),
+            )
+            .await?;
+        let device = request
+            .get_ref()
+            .device
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("device is missing"))?;
+        let id = Uuid::from_str(&device.id).map_err(|e| e.status())?;
+        let device = device_profile::Device {
+            id: id.into(),
+            ..device_from_api(device)?
+        };
+        device_profile::update_device(device)
+            .await
+            .map_err(|e| e.status())?;
+        let mut response = Response::new(());
+        response
+            .metadata_mut()
+            .insert("x-log-device_id", id.to_string().parse().unwrap());
+        Ok(response)
+    }
+
+    async fn set_repository_link(
+        &self,
+        request: Request<api::SetDeviceProfileRepositoryLinkRequest>,
+    ) -> Result<Response<()>, Status> {
+        self.validator
+            .validate(
+                request.extensions(),
+                validator::ValidateDeviceProfileRepositoryLinkAccess,
+            )
+            .await?;
+        let req = request.get_ref();
+        let id = Uuid::from_str(&req.id).map_err(|e| e.status())?;
+        let existing = device_profile::get(&id).await.map_err(|e| e.status())?;
+        if existing.tenant_id.is_some() {
+            return Err(Status::failed_precondition(
+                "repository links can only be changed on global device-profiles",
+            ));
+        }
+        if req.vendor_profile_id > u16::MAX as u32 {
+            return Err(Status::invalid_argument(
+                "vendor_profile_id must be 0..65535",
+            ));
+        }
+        let device_id = if req.device_id.is_empty() {
+            if !req.firmware_version.is_empty() || req.vendor_profile_id != 0 {
+                return Err(Status::invalid_argument(
+                    "clearing a link requires empty firmware_version and zero vendor_profile_id",
+                ));
+            }
+            None
+        } else {
+            Some(Uuid::from_str(&req.device_id).map_err(|e| e.status())?)
+        };
+        validate_catalog_text("firmware_version", &req.firmware_version)?;
+        if req.firmware_version.chars().count() > 20 {
+            return Err(Status::invalid_argument(
+                "firmware_version must not exceed 20 characters",
+            ));
+        }
+        device_profile::set_repository_link(
+            id,
+            device_id,
+            &req.firmware_version,
+            req.vendor_profile_id as i32,
+        )
+        .await
+        .map_err(|e| e.status())?;
+        let mut response = Response::new(());
+        response
+            .metadata_mut()
+            .insert("x-log-device_profile_id", id.to_string().parse().unwrap());
+        Ok(response)
     }
 
     async fn get_device(
@@ -927,6 +1098,77 @@ impl DeviceProfileService for DeviceProfile {
         }))
     }
 }
+
+fn validate_catalog_text(field: &str, value: &str) -> Result<(), Status> {
+    if value.contains('\0') {
+        return Err(Status::invalid_argument(format!(
+            "{field} must not contain null characters"
+        )));
+    }
+    Ok(())
+}
+
+fn catalog_metadata(
+    metadata: &std::collections::HashMap<String, String>,
+) -> Result<fields::KeyValue, Status> {
+    for (key, value) in metadata {
+        validate_catalog_text("metadata key", key)?;
+        validate_catalog_text("metadata value", value)?;
+    }
+    Ok(fields::KeyValue::new(metadata.clone()))
+}
+
+fn vendor_from_api(vendor: &api::DeviceProfileVendor) -> Result<device_profile::Vendor, Status> {
+    validate_catalog_text("vendor name", &vendor.name)?;
+    if vendor.name.trim().is_empty() {
+        return Err(Status::invalid_argument("vendor name must not be empty"));
+    }
+    if vendor.vendor_id > u16::MAX as u32 {
+        return Err(Status::invalid_argument(
+            "vendor_id must be 0..65535 (TR005)",
+        ));
+    }
+    for oui in &vendor.ouis {
+        validate_catalog_text("OUI", oui)?;
+    }
+    Ok(device_profile::Vendor {
+        name: vendor.name.clone(),
+        vendor_id: vendor.vendor_id as i32,
+        ouis: fields::StringVec::new(vendor.ouis.iter().cloned().map(Some).collect()),
+        metadata: catalog_metadata(&vendor.metadata)?,
+        ..Default::default()
+    })
+}
+
+fn device_from_api(device: &api::DeviceProfileDevice) -> Result<device_profile::Device, Status> {
+    validate_catalog_text("device name", &device.name)?;
+    validate_catalog_text("device description", &device.description)?;
+    if device.name.trim().is_empty() {
+        return Err(Status::invalid_argument("device name must not be empty"));
+    }
+    if device.name.chars().count() > 100 {
+        return Err(Status::invalid_argument(
+            "device name must not exceed 100 characters",
+        ));
+    }
+    Ok(device_profile::Device {
+        vendor_id: Uuid::from_str(&device.vendor_id)
+            .map_err(|e| e.status())?
+            .into(),
+        name: device.name.clone(),
+        description: device.description.clone(),
+        metadata: catalog_metadata(&device.metadata)?,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+#[path = "device_profile_catalog_test.rs"]
+mod catalog_test;
+
+#[cfg(test)]
+#[path = "device_profile_catalog_review_test.rs"]
+mod catalog_review_test;
 
 #[cfg(test)]
 pub mod test {
@@ -1191,6 +1433,18 @@ pub mod test {
         let get_resp = service.get_device(get_req).await.unwrap();
         let get_resp = get_resp.get_ref();
         assert_eq!(get_resp.device.as_ref().unwrap().id, dp_device_id);
+
+        // Explicitly unlink the global profile before deleting its catalog model.
+        service
+            .set_repository_link(get_request(
+                &u.id,
+                api::SetDeviceProfileRepositoryLinkRequest {
+                    id: dp_vendor.id.to_string(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
 
         // delete device
         let del_req = get_request(

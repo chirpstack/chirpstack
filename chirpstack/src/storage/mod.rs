@@ -92,6 +92,11 @@ pub use postgres::{AsyncPgPoolConnection as AsyncDbPoolConnection, get_async_db_
 #[cfg(feature = "sqlite")]
 pub use sqlite::{AsyncSqlitePoolConnection as AsyncDbPoolConnection, get_async_db_conn};
 
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) fn close_test_sqlite_pool() {
+    sqlite::close_test_pool();
+}
+
 #[derive(Clone)]
 pub enum AsyncRedisPool {
     Client(deadpool_redis::Pool),

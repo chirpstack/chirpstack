@@ -17,6 +17,89 @@ use super::{error, fields, get_async_db_conn};
 use crate::api::helpers::ToProto;
 use crate::codec::Codec;
 
+#[cfg(feature = "postgres")]
+type CatalogConnection = diesel_async::AsyncPgConnection;
+#[cfg(feature = "sqlite")]
+type CatalogConnection =
+    diesel_async::sync_connection_wrapper::SyncConnectionWrapper<diesel::SqliteConnection>;
+
+// Serialize catalog API writes across server instances. SQLite's write_transaction!
+// uses BEGIN IMMEDIATE instead. READ COMMITTED must be set before the lock's
+// SELECT takes a snapshot, regardless of the PostgreSQL session default.
+// Importer writes deliberately remain unchanged;
+// API management and repository imports are alternative operating modes.
+async fn lock_catalog(_c: &mut CatalogConnection) -> Result<(), Error> {
+    #[cfg(feature = "postgres")]
+    diesel_async::SimpleAsyncConnection::batch_execute(
+        _c,
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(7640071201071)",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn catalog_vendor_id(c: &mut CatalogConnection, id: fields::Uuid) -> Result<i32, Error> {
+    device_profile_vendor::table
+        .find(id)
+        .select(device_profile_vendor::vendor_id)
+        .first(c)
+        .await
+        .map_err(|e| Error::from_diesel(e, id.to_string()))
+}
+
+// Called after a tentative change, within the same locked transaction. Any
+// conflict rolls the change back, including changes to a model or vendor.
+async fn validate_tr005_assignments(
+    c: &mut CatalogConnection,
+    vendor_id: i32,
+    profile_ids: &[i32],
+) -> Result<(), Error> {
+    // Zero does not introduce a TR005 key. Unrelated legacy conflicts must not
+    // prevent linking an unassigned variant or writing a different, free key.
+    if !profile_ids.iter().any(|id| *id != 0) {
+        return Ok(());
+    }
+    if !(0..=u16::MAX as i32).contains(&vendor_id) {
+        return Err(Error::FailedPrecondition(format!(
+            "Legacy vendor_id {vendor_id} is outside 0..65535; correct it with UpdateVendor before assigning nonzero TR005 profile IDs"
+        )));
+    }
+    if profile_ids
+        .iter()
+        .any(|id| !(0..=u16::MAX as i32).contains(id))
+    {
+        return Err(Error::FailedPrecondition(
+            "Correct legacy TR005 profile IDs outside 0..65535 before moving their assignments"
+                .into(),
+        ));
+    }
+    let duplicate: Option<i32> = device_profile::table
+        .inner_join(
+            device_profile_device::table.on(device_profile::device_id
+                .assume_not_null()
+                .eq(device_profile_device::id)),
+        )
+        .inner_join(
+            device_profile_vendor::table
+                .on(device_profile_device::vendor_id.eq(device_profile_vendor::id)),
+        )
+        .filter(device_profile_vendor::vendor_id.eq(vendor_id))
+        .filter(device_profile::vendor_profile_id.eq_any(profile_ids))
+        .filter(device_profile::vendor_profile_id.ne(0))
+        .group_by(device_profile::vendor_profile_id)
+        .having(dsl::count_star().gt(1))
+        .select(device_profile::vendor_profile_id)
+        .first(c)
+        .await
+        .optional()?;
+    if let Some(profile_id) = duplicate {
+        return Err(Error::AlreadyExists(format!(
+            "TR005 vendor_id {vendor_id}, vendor_profile_id {profile_id}"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Queryable, Insertable, Debug, PartialEq, Eq)]
 #[diesel(table_name = device_profile_vendor)]
 pub struct Vendor {
@@ -261,7 +344,11 @@ pub async fn get_by_profile_id(
     vendor_id: i32,
     vendor_profile_id: i32,
 ) -> Result<DeviceProfile, Error> {
-    let dp = device_profile::table
+    let key = format!("Vendor ID: {vendor_id}, Vendor Profile ID: {vendor_profile_id}");
+    if vendor_profile_id == 0 {
+        return Err(Error::NotFound(key));
+    }
+    let mut profiles: Vec<DeviceProfile> = device_profile::table
         .inner_join(
             device_profile_device::table.on(device_profile::device_id
                 .assume_not_null()
@@ -277,19 +364,16 @@ pub async fn get_by_profile_id(
                 .eq(&vendor_id)
                 .and(device_profile::vendor_profile_id.eq(&vendor_profile_id)),
         )
-        .first(&mut get_async_db_conn().await?)
-        .await
-        .map_err(|e| {
-            Error::from_diesel(
-                e,
-                format!(
-                    "Vendor ID: {}, Vendor Profile ID: {}",
-                    vendor_id, vendor_profile_id
-                ),
-            )
-        })?;
-
-    Ok(dp)
+        .limit(2)
+        .load(&mut get_async_db_conn().await?)
+        .await?;
+    match profiles.len() {
+        0 => Err(Error::NotFound(key)),
+        1 => Ok(profiles.remove(0)),
+        _ => Err(Error::FailedPrecondition(format!(
+            "Ambiguous TR005 assignment ({key})"
+        ))),
+    }
 }
 
 pub async fn get_for_device_id_region_and_fw(
@@ -312,8 +396,28 @@ pub async fn get_for_device_id_region_and_fw(
 }
 
 pub async fn update(dp: DeviceProfile) -> Result<DeviceProfile, Error> {
+    update_inner(dp, false).await
+}
+
+// API profile updates must not overwrite a concurrently changed repository link.
+pub async fn update_preserving_repository_link(dp: DeviceProfile) -> Result<DeviceProfile, Error> {
+    update_inner(dp, true).await
+}
+
+async fn update_inner(
+    dp: DeviceProfile,
+    preserve_repository_link: bool,
+) -> Result<DeviceProfile, Error> {
     dp.validate()
         .map_err(|e| Error::Validation(e.to_string()))?;
+
+    let repository_changes = (!preserve_repository_link).then(|| {
+        (
+            device_profile::device_id.eq(&dp.device_id),
+            device_profile::firmware_version.eq(&dp.firmware_version),
+            device_profile::vendor_profile_id.eq(&dp.vendor_profile_id),
+        )
+    });
 
     let dp: DeviceProfile = diesel::update(device_profile::dsl::device_profile.find(&dp.id))
         .set((
@@ -343,9 +447,7 @@ pub async fn update(dp: DeviceProfile) -> Result<DeviceProfile, Error> {
             device_profile::class_c_params.eq(&dp.class_c_params),
             device_profile::relay_params.eq(&dp.relay_params),
             device_profile::app_layer_params.eq(&dp.app_layer_params),
-            device_profile::device_id.eq(&dp.device_id),
-            device_profile::firmware_version.eq(&dp.firmware_version),
-            device_profile::vendor_profile_id.eq(&dp.vendor_profile_id),
+            repository_changes,
             device_profile::supported_uplink_data_rates.eq(&dp.supported_uplink_data_rates),
         ))
         .get_result(&mut get_async_db_conn().await?)
@@ -364,6 +466,87 @@ pub async fn set_measurements(id: Uuid, m: &fields::Measurements) -> Result<Devi
             .await
             .map_err(|e| Error::from_diesel(e, id.to_string()))?;
     info!(id = %id, "Device-profile measurements updated");
+    Ok(dp)
+}
+
+pub async fn set_repository_link(
+    id: Uuid,
+    device_id: Option<Uuid>,
+    firmware_version: &str,
+    vendor_profile_id: i32,
+) -> Result<DeviceProfile, Error> {
+    let mut c = get_async_db_conn().await?;
+    set_repository_link_on_connection(&mut c, id, device_id, firmware_version, vendor_profile_id)
+        .await
+}
+
+async fn set_repository_link_on_connection(
+    c: &mut CatalogConnection,
+    id: Uuid,
+    device_id: Option<Uuid>,
+    firmware_version: &str,
+    vendor_profile_id: i32,
+) -> Result<DeviceProfile, Error> {
+    let id = fields::Uuid::from(id);
+    let global_profile = device_profile::table
+        .find(id)
+        .filter(device_profile::tenant_id.is_null());
+    let dp = write_transaction!(c, DeviceProfile, async |c| {
+        lock_catalog(c).await?;
+        let vendor_id: Option<i32> = if let Some(device_id) = device_id {
+            Some(
+                device_profile_device::table
+                    .inner_join(device_profile_vendor::table)
+                    .filter(device_profile_device::id.eq(fields::Uuid::from(device_id)))
+                    .select(device_profile_vendor::vendor_id)
+                    .first(c)
+                    .await
+                    .map_err(|e| Error::from_diesel(e, device_id.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let destination = vendor_id.filter(|_| vendor_profile_id != 0);
+        let key_changed = if let Some(vendor_id) = destination {
+            let previous: (Option<i32>, i32) = device_profile::table
+                .left_join(
+                    device_profile_device::table
+                        .on(device_profile::device_id.eq(device_profile_device::id.nullable())),
+                )
+                .left_join(
+                    device_profile_vendor::table
+                        .on(device_profile_device::vendor_id.eq(device_profile_vendor::id)),
+                )
+                .filter(device_profile::id.eq(id))
+                .filter(device_profile::tenant_id.is_null())
+                .select((
+                    device_profile_vendor::vendor_id.nullable(),
+                    device_profile::vendor_profile_id,
+                ))
+                .first(c)
+                .await
+                .map_err(|e| Error::from_diesel(e, id.to_string()))?;
+            previous != (Some(vendor_id), vendor_profile_id)
+        } else {
+            false
+        };
+        let dp: DeviceProfile = diesel::update(global_profile)
+            .set((
+                device_profile::updated_at.eq(Utc::now()),
+                device_profile::device_id.eq(device_id.map(fields::Uuid::from)),
+                device_profile::firmware_version.eq(firmware_version),
+                device_profile::vendor_profile_id.eq(vendor_profile_id),
+            ))
+            .get_result(c)
+            .await
+            .map_err(|e| Error::from_diesel(e, id.to_string()))?;
+        if let Some(vendor_id) = destination.filter(|_| key_changed) {
+            validate_tr005_assignments(c, vendor_id, &[vendor_profile_id]).await?;
+        }
+        Ok(dp)
+    })
+    .await?;
+    info!(id = %id, "Device-profile repository link updated");
     Ok(dp)
 }
 
@@ -543,6 +726,54 @@ pub async fn list(
     Ok(items)
 }
 
+pub async fn create_vendor(v: Vendor) -> Result<Vendor, Error> {
+    diesel::insert_into(device_profile_vendor::table)
+        .values(&v)
+        .get_result(&mut get_async_db_conn().await?)
+        .await
+        .map_err(|e| Error::from_diesel(e, v.id.to_string()))
+}
+
+pub async fn update_vendor(v: Vendor) -> Result<Vendor, Error> {
+    let mut c = get_async_db_conn().await?;
+    write_transaction!(c, Vendor, async |c| {
+        lock_catalog(c).await?;
+        let previous: Vendor = device_profile_vendor::table
+            .find(&v.id)
+            .first(c)
+            .await
+            .map_err(|e| Error::from_diesel(e, v.id.to_string()))?;
+        let updated = diesel::update(device_profile_vendor::table.find(&v.id))
+            .set((
+                device_profile_vendor::updated_at.eq(Utc::now()),
+                device_profile_vendor::name.eq(&v.name),
+                device_profile_vendor::vendor_id.eq(v.vendor_id),
+                device_profile_vendor::ouis.eq(&v.ouis),
+                device_profile_vendor::metadata.eq(&v.metadata),
+            ))
+            .get_result(c)
+            .await
+            .map_err(|e| Error::from_diesel(e, v.id.to_string()))?;
+        if previous.vendor_id != v.vendor_id {
+            let profile_ids: Vec<i32> = device_profile::table
+                .inner_join(
+                    device_profile_device::table.on(device_profile::device_id
+                        .assume_not_null()
+                        .eq(device_profile_device::id)),
+                )
+                .filter(device_profile_device::vendor_id.eq(v.id))
+                .filter(device_profile::vendor_profile_id.ne(0))
+                .select(device_profile::vendor_profile_id)
+                .distinct()
+                .load(c)
+                .await?;
+            validate_tr005_assignments(c, v.vendor_id, &profile_ids).await?;
+        }
+        Ok(updated)
+    })
+    .await
+}
+
 pub async fn upsert_vendor(v: Vendor) -> Result<Vendor, Error> {
     let v: Vendor = diesel::insert_into(device_profile_vendor::table)
         .values(&v)
@@ -629,16 +860,88 @@ pub async fn get_vendor(id: Uuid) -> Result<Vendor, Error> {
 }
 
 pub async fn delete_vendor(id: uuid::Uuid) -> Result<(), Error> {
-    let ra = diesel::delete(device_profile_vendor::table.find(&fields::Uuid::from(id)))
-        .execute(&mut get_async_db_conn().await?)
-        .await?;
+    let mut c = get_async_db_conn().await?;
+    write_transaction!(c, (), async |c| {
+        lock_catalog(c).await?;
+        let linked: i64 = device_profile::table
+            .inner_join(
+                device_profile_device::table.on(device_profile::device_id
+                    .assume_not_null()
+                    .eq(device_profile_device::id)),
+            )
+            .filter(device_profile_device::vendor_id.eq(fields::Uuid::from(id)))
+            .count()
+            .get_result(c)
+            .await?;
+        if linked != 0 {
+            return Err(Error::FailedPrecondition(
+                "Unlink all device-profiles before deleting their vendor".into(),
+            ));
+        }
+        let ra = diesel::delete(device_profile_vendor::table.find(&fields::Uuid::from(id)))
+            .execute(c)
+            .await?;
 
-    if ra == 0 {
-        return Err(Error::NotFound(id.to_string()));
-    }
+        if ra == 0 {
+            return Err(Error::NotFound(id.to_string()));
+        }
 
-    info!(id = %id, "Device-profile vendor deleted");
-    Ok(())
+        info!(id = %id, "Device-profile vendor deleted");
+        Ok(())
+    })
+    .await
+}
+
+pub async fn create_device(d: Device) -> Result<Device, Error> {
+    let mut c = get_async_db_conn().await?;
+    write_transaction!(c, Device, async |c| {
+        lock_catalog(c).await?;
+        catalog_vendor_id(c, d.vendor_id).await?;
+        diesel::insert_into(device_profile_device::table)
+            .values(&d)
+            .get_result(c)
+            .await
+            .map_err(|e| Error::from_diesel(e, d.id.to_string()))
+    })
+    .await
+}
+
+pub async fn update_device(d: Device) -> Result<Device, Error> {
+    let mut c = get_async_db_conn().await?;
+    write_transaction!(c, Device, async |c| {
+        lock_catalog(c).await?;
+        let previous: Device = device_profile_device::table
+            .find(&d.id)
+            .first(c)
+            .await
+            .map_err(|e| Error::from_diesel(e, d.id.to_string()))?;
+        let vendor_id = catalog_vendor_id(c, d.vendor_id).await?;
+        let updated = diesel::update(device_profile_device::table.find(&d.id))
+            .set((
+                device_profile_device::updated_at.eq(Utc::now()),
+                device_profile_device::vendor_id.eq(&d.vendor_id),
+                device_profile_device::name.eq(&d.name),
+                device_profile_device::description.eq(&d.description),
+                device_profile_device::metadata.eq(&d.metadata),
+            ))
+            .get_result(c)
+            .await
+            .map_err(|e| Error::from_diesel(e, d.id.to_string()))?;
+        if previous.vendor_id != d.vendor_id
+            && catalog_vendor_id(c, previous.vendor_id).await? != vendor_id
+        {
+            let profile_ids: Vec<i32> = device_profile::table
+                .filter(device_profile::device_id.eq(d.id))
+                .filter(device_profile::vendor_profile_id.ne(0))
+                .select(device_profile::vendor_profile_id)
+                .distinct()
+                .load(c)
+                .await?;
+            validate_tr005_assignments(c, vendor_id, &profile_ids).await?;
+        }
+        Ok(updated)
+    })
+    .await
 }
 
 pub async fn upsert_device(d: Device) -> Result<Device, Error> {
@@ -662,16 +965,31 @@ pub async fn upsert_device(d: Device) -> Result<Device, Error> {
 }
 
 pub async fn delete_device(id: uuid::Uuid) -> Result<(), Error> {
-    let ra = diesel::delete(device_profile_device::table.find(&fields::Uuid::from(id)))
-        .execute(&mut get_async_db_conn().await?)
-        .await?;
+    let mut c = get_async_db_conn().await?;
+    write_transaction!(c, (), async |c| {
+        lock_catalog(c).await?;
+        let linked: i64 = device_profile::table
+            .filter(device_profile::device_id.eq(fields::Uuid::from(id)))
+            .count()
+            .get_result(c)
+            .await?;
+        if linked != 0 {
+            return Err(Error::FailedPrecondition(
+                "Unlink all device-profiles before deleting their model".into(),
+            ));
+        }
+        let ra = diesel::delete(device_profile_device::table.find(&fields::Uuid::from(id)))
+            .execute(c)
+            .await?;
 
-    if ra == 0 {
-        return Err(Error::NotFound(id.to_string()));
-    }
+        if ra == 0 {
+            return Err(Error::NotFound(id.to_string()));
+        }
 
-    info!(id = %id, "Device-profile device deleted");
-    Ok(())
+        info!(id = %id, "Device-profile device deleted");
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -679,6 +997,112 @@ pub mod test {
     use super::*;
     use crate::storage;
     use crate::test;
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn tr005_writers_use_fresh_snapshots_with_repeatable_read_sessions() {
+        use diesel::sql_types::{BigInt, Integer};
+        use diesel_async::{AsyncConnection, SimpleAsyncConnection};
+
+        #[derive(diesel::QueryableByName)]
+        struct BackendPid {
+            #[diesel(sql_type = Integer)]
+            pid: i32,
+        }
+
+        #[derive(diesel::QueryableByName)]
+        struct Waiting {
+            #[diesel(sql_type = BigInt)]
+            count: i64,
+        }
+
+        let _guard = test::prepare().await;
+        let vendor = create_vendor(Vendor {
+            name: "Concurrent vendor".into(),
+            vendor_id: 123,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let model = create_device(Device {
+            name: "Concurrent model".into(),
+            vendor_id: vendor.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut profiles = Vec::new();
+        for name in ["First writer", "Second writer"] {
+            profiles.push(
+                create(DeviceProfile {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            );
+        }
+
+        // Keep the fixture's DSN and connection options. Set the default only
+        // on the checked-out sessions that will execute the competing writes.
+        let mut gate = get_async_db_conn().await.unwrap();
+        let mut writers = Vec::new();
+        for profile in profiles {
+            let mut conn = get_async_db_conn().await.unwrap();
+            conn.batch_execute("SET default_transaction_isolation TO 'repeatable read'")
+                .await
+                .unwrap();
+            let pid: BackendPid = diesel::sql_query("SELECT pg_backend_pid() AS pid")
+                .get_result(&mut conn)
+                .await
+                .unwrap();
+            writers.push((conn, pid.pid, *profile.id));
+        }
+        let [
+            (mut first_conn, first_pid, first_id),
+            (mut second_conn, second_pid, second_id),
+        ] = writers.try_into().ok().unwrap();
+        let model_id = *model.id;
+
+        // Let both writers reach the lock before either can commit.
+        let (first, second, queued) = gate.transaction::<_, Error, _>(async |gate| {
+            lock_catalog(gate).await?;
+            let first = tokio::spawn(async move {
+                set_repository_link_on_connection(&mut first_conn, first_id, Some(model_id), "1.0", 42).await
+            });
+            let second = tokio::spawn(async move {
+                set_repository_link_on_connection(&mut second_conn, second_id, Some(model_id), "1.0", 42).await
+            });
+            let queued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let waiting: Waiting = diesel::sql_query(
+                        "SELECT count(*) AS count FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND pid IN ($1, $2)",
+                    )
+                    .bind::<Integer, _>(first_pid)
+                    .bind::<Integer, _>(second_pid)
+                    .get_result(gate)
+                    .await?;
+                    if waiting.count == 2 {
+                        return Ok::<_, Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await;
+            Ok((first, second, queued))
+        }).await.unwrap();
+        // The gate transaction releases the lock before the writers are joined.
+        let (first, second) = tokio::join!(first, second);
+        let first = first.unwrap();
+        let second = second.unwrap();
+        queued
+            .expect("both writers must wait on the catalog lock")
+            .unwrap();
+        assert!(matches!(
+            (first, second),
+            (Ok(_), Err(Error::AlreadyExists(_))) | (Err(Error::AlreadyExists(_)), Ok(_))
+        ));
+        get_by_profile_id(123, 42).await.unwrap();
+    }
 
     struct FilterTest<'a> {
         filters: Filters,

@@ -141,6 +141,7 @@
   httpmock.workspace = true
   bytes.workspace = true
   dotenv.workspace = true
+  tempfile = "3"
 
 [features]
   default = ["postgres"]

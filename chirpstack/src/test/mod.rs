@@ -21,14 +21,38 @@ static TRACING_INIT: Once = Once::new();
 
 static TEST_MUX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-pub async fn prepare<'a>() -> std::sync::MutexGuard<'a, ()> {
+pub struct TestGuard<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+    #[cfg(feature = "sqlite")]
+    sqlite_directory: Option<tempfile::TempDir>,
+}
+
+#[cfg(feature = "sqlite")]
+impl Drop for TestGuard<'_> {
+    fn drop(&mut self) {
+        {
+            // Close pooled handles before deleting the database and its journal.
+            // Keep TEST_MUX locked until cleanup completes.
+            storage::close_test_sqlite_pool();
+            if let Some(directory) = self.sqlite_directory.take() {
+                directory.close().expect("remove temporary SQLite database");
+            }
+        }
+    }
+}
+
+pub async fn prepare<'a>() -> TestGuard<'a> {
     dotenv::dotenv().ok();
     dotenv::from_filename(".env.local").ok();
 
     // Set a mutex lock to make sure database dependent tests are not overlapping. At the end of
     // the function the guard is returned, so that the mutex guard can be kept during the lifetime
     // of the function running the tests.
-    let guard = TEST_MUX.lock().unwrap();
+    let guard = TestGuard {
+        _guard: TEST_MUX.lock().unwrap(),
+        #[cfg(feature = "sqlite")]
+        sqlite_directory: Some(tempfile::tempdir().unwrap()),
+    };
 
     // Set logger
     TRACING_INIT.call_once(|| {
@@ -40,6 +64,19 @@ pub async fn prepare<'a>() -> std::sync::MutexGuard<'a, ()> {
     conf.postgresql.dsn = env::var("TEST_POSTGRESQL_DSN").unwrap();
     conf.redis.servers = vec![env::var("TEST_REDIS_URL").unwrap()];
     conf.sqlite.path = ":memory:".to_string();
+    // Every SQLite test gets a fresh shared file by default, including in CI.
+    #[cfg(feature = "sqlite")]
+    {
+        conf.sqlite.path = guard
+            .sqlite_directory
+            .as_ref()
+            .unwrap()
+            .path()
+            .join("test.sqlite")
+            .to_str()
+            .unwrap()
+            .to_string();
+    }
     conf.network.enabled_regions = vec!["eu868".to_string()];
     conf.network.scheduler.class_b_schedule_advance = Duration::from_secs(128 * 2);
     conf.regions = vec![config::Region {
