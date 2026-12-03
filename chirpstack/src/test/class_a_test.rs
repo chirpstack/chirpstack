@@ -1,5 +1,3 @@
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use uuid::Uuid;
@@ -7,27 +5,15 @@ use uuid::Uuid;
 use super::assert;
 use crate::storage::{
     application, device, device::DeviceClass, device_profile, device_queue, fields, gateway,
-    mac_command, reset_redis, tenant,
+    mac_command, tenant,
 };
-use crate::{config, gateway::backend as gateway_backend, integration, region, test, uplink};
+use crate::{
+    config, region,
+    test::{self, UplinkTest},
+    uplink,
+};
 use chirpstack_api::{common, gw, integration as integration_pb, internal, stream};
-use lrwn::region::CommonName;
 use lrwn::{AES128Key, DevAddr, EUI64};
-
-type Function = Box<dyn Fn() -> Pin<Box<dyn Future<Output = ()>>>>;
-
-struct Test {
-    name: String,
-    dev_eui: EUI64,
-    device_queue_items: Vec<device_queue::DeviceQueueItem>,
-    before_func: Option<Function>,
-    after_func: Option<Function>,
-    device_session: Option<internal::DeviceSession>,
-    tx_info: gw::UplinkTxInfo,
-    rx_info: gw::UplinkRxInfo,
-    phy_payload: lrwn::PhyPayload,
-    assert: Vec<assert::Validator>,
-}
 
 #[tokio::test]
 async fn test_gateway_filtering() {
@@ -138,7 +124,7 @@ async fn test_gateway_filtering() {
     uplink::helpers::set_uplink_modulation("eu868", &mut tx_info, 0).unwrap();
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "private gateway of same tenant".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -165,7 +151,7 @@ async fn test_gateway_filtering() {
             },
             assert: vec![assert::f_cnt_up(dev.dev_eui, 8)],
         },
-        Test {
+        UplinkTest {
             name: "private gateway other tenant".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -204,7 +190,7 @@ async fn test_gateway_filtering() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -289,7 +275,7 @@ async fn test_lorawan_10_errors() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "invalid frame-counter (did not increment)".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -322,7 +308,7 @@ async fn test_lorawan_10_errors() {
                 assert::no_uplink_event(),
             ],
         },
-        Test {
+        UplinkTest {
             name: "invalid frame-counter (reset)".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -354,7 +340,7 @@ async fn test_lorawan_10_errors() {
                 assert::no_uplink_event(),
             ],
         },
-        Test {
+        UplinkTest {
             name: "invalid mic".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -404,7 +390,7 @@ async fn test_lorawan_10_errors() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -495,7 +481,7 @@ async fn test_lorawan_11_errors() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "invalid frequency (MIC)".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -522,7 +508,7 @@ async fn test_lorawan_11_errors() {
             },
             assert: vec![assert::no_uplink_event()],
         },
-        Test {
+        UplinkTest {
             name: "invalid frequency (MIC)".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -561,7 +547,7 @@ async fn test_lorawan_11_errors() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -648,7 +634,7 @@ async fn test_lorawan_10_skip_f_cnt() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "frame-counter is invalid but not 0".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -698,7 +684,7 @@ async fn test_lorawan_10_skip_f_cnt() {
                 assert::n_f_cnt_down(dev.dev_eui, 5),
             ],
         },
-        Test {
+        UplinkTest {
             name: "frame-counter is invalid and 0".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -760,7 +746,7 @@ async fn test_lorawan_10_skip_f_cnt() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -845,7 +831,7 @@ async fn test_lorawan_10_device_disabled() {
         ..Default::default()
     };
 
-    let tests = vec![Test {
+    let tests = vec![UplinkTest {
         name: "uplink ignored".into(),
         dev_eui: dev.dev_eui,
         device_queue_items: vec![],
@@ -878,7 +864,7 @@ async fn test_lorawan_10_device_disabled() {
     }];
 
     for tst in &tests {
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -973,7 +959,7 @@ async fn test_lorawan_10_uplink() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink with payload".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -1025,7 +1011,7 @@ async fn test_lorawan_10_uplink() {
                 }),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink with payload using LR-FHSS dr".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -1098,7 +1084,7 @@ async fn test_lorawan_10_uplink() {
                 }),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink with payload + ACK".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -1178,7 +1164,87 @@ async fn test_lorawan_10_uplink() {
                 }),
             ],
         },
-        Test {
+        UplinkTest {
+            name: "unconfirmed uplink with payload + notACK".into(),
+            dev_eui: dev.dev_eui,
+            device_queue_items: vec![device_queue::DeviceQueueItem {
+                id: Uuid::nil().into(),
+                dev_eui: dev.dev_eui,
+                f_port: 1,
+                f_cnt_down: Some(4),
+                is_pending: true,
+                ..Default::default()
+            }],
+            before_func: None,
+            after_func: None,
+            device_session: Some(ds.clone()),
+            tx_info: tx_info.clone(),
+            rx_info: rx_info.clone(),
+            phy_payload: lrwn::PhyPayload {
+                mhdr: lrwn::MHDR {
+                    f_type: lrwn::FType::UnconfirmedDataUp,
+                    major: lrwn::Major::LoRaWANR1,
+                },
+                payload: lrwn::Payload::MACPayload(lrwn::MACPayload {
+                    fhdr: lrwn::FHDR {
+                        devaddr: lrwn::DevAddr::from_be_bytes([1, 2, 3, 4]),
+                        f_cnt: 10,
+                        f_ctrl: lrwn::FCtrl {
+                            ack: false,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    f_port: Some(1),
+                    frm_payload: Some(lrwn::FRMPayload::Raw(vec![1, 2, 3, 4])),
+                }),
+                mic: Some([104, 147, 35, 121]),
+            },
+            assert: vec![
+                assert::f_cnt_up(dev.dev_eui, 11),
+                assert::n_f_cnt_down(dev.dev_eui, 5),
+                assert::ack_event(integration_pb::AckEvent {
+                    device_info: Some(integration_pb::DeviceInfo {
+                        tenant_name: t.name.clone(),
+                        tenant_id: t.id.to_string(),
+                        application_name: app.name.clone(),
+                        application_id: app.id.to_string(),
+                        device_profile_name: dp.name.clone(),
+                        device_profile_id: dp.id.to_string(),
+                        device_name: dev.name.clone(),
+                        dev_eui: dev.dev_eui.to_string(),
+                        ..Default::default()
+                    }),
+                    queue_item_id: Uuid::nil().to_string(),
+                    acknowledged: false,
+                    f_cnt_down: 4,
+                    ..Default::default()
+                }),
+                assert::uplink_event(integration_pb::UplinkEvent {
+                    device_info: Some(integration_pb::DeviceInfo {
+                        tenant_name: t.name.clone(),
+                        tenant_id: t.id.to_string(),
+                        application_name: app.name.clone(),
+                        application_id: app.id.to_string(),
+                        device_profile_name: dp.name.clone(),
+                        device_profile_id: dp.id.to_string(),
+                        device_name: dev.name.clone(),
+                        dev_eui: dev.dev_eui.to_string(),
+                        ..Default::default()
+                    }),
+                    dev_addr: "01020304".into(),
+                    tx_info: Some(tx_info.clone()),
+                    rx_info: vec![rx_info.clone()],
+                    f_cnt: 10,
+                    f_port: 1,
+                    dr: 0,
+                    data: vec![215, 241, 112, 52],
+                    region_config_id: "eu868".into(),
+                    ..Default::default()
+                }),
+            ],
+        },
+        UplinkTest {
             name: "unconfirmed uplink without payload (just FPort)".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -1230,7 +1296,7 @@ async fn test_lorawan_10_uplink() {
                 }),
             ],
         },
-        Test {
+        UplinkTest {
             name: "confirmed uplink with payload".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -1343,7 +1409,7 @@ async fn test_lorawan_10_uplink() {
                 }),
             ],
         },
-        Test {
+        UplinkTest {
             name: "confirmed uplink without payload".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -1455,7 +1521,7 @@ async fn test_lorawan_10_uplink() {
                 }),
             ],
         },
-        Test {
+        UplinkTest {
             name: "uplink of class-c device updates scheduler_run_after".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -1524,7 +1590,7 @@ async fn test_lorawan_10_uplink() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -1629,7 +1695,7 @@ async fn test_lorawan_10_end_to_end_enc() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "end-to-end encryption with session key id".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -1681,7 +1747,7 @@ async fn test_lorawan_10_end_to_end_enc() {
                 ..Default::default()
             })],
         },
-        Test {
+        UplinkTest {
             name: "end-to-end encryption with AppSKey".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -1736,7 +1802,7 @@ async fn test_lorawan_10_end_to_end_enc() {
                 ..Default::default()
             })],
         },
-        Test {
+        UplinkTest {
             name: "end-to-end encryption using AppSkey + encrypted downlink".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -1857,7 +1923,7 @@ async fn test_lorawan_10_end_to_end_enc() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -1953,7 +2019,7 @@ async fn test_lorawan_11_uplink() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink with payload".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -2005,7 +2071,7 @@ async fn test_lorawan_11_uplink() {
                 }),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink with payload + ACK".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -2097,7 +2163,7 @@ async fn test_lorawan_11_uplink() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -2195,7 +2261,7 @@ async fn test_lorawan_10_rx_delay() {
         ..Default::default()
     };
 
-    let tests = vec![Test {
+    let tests = vec![UplinkTest {
         name: "confirmed uplink without payload (rx_delay = 3)".into(),
         dev_eui: dev.dev_eui,
         device_queue_items: vec![],
@@ -2318,15 +2384,15 @@ async fn test_lorawan_10_rx_delay() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 
-    // Test with RX1 Delay decreased in device-profile.
+    // UplinkTest with RX1 Delay decreased in device-profile.
     // This should make any difference as we only accept users to increase the RX1 Delay.
     dp.rx1_delay = 2;
     let mut dp = device_profile::update(dp).await.unwrap();
 
-    let tests = vec![Test {
+    let tests = vec![UplinkTest {
         name: "confirmed uplink without payload (dp.rx1_delay=2, used rx_delay = 3)".into(),
         dev_eui: dev.dev_eui,
         device_queue_items: vec![],
@@ -2449,15 +2515,15 @@ async fn test_lorawan_10_rx_delay() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 
-    // Test with RX1 Delay increased in device-profile.
+    // UplinkTest with RX1 Delay increased in device-profile.
     // This should trigger a mac-command.
     dp.rx1_delay = 5;
     let dp = device_profile::update(dp).await.unwrap();
 
-    let tests = vec![Test {
+    let tests = vec![UplinkTest {
         name: "confirmed uplink without payload (dp.rx1_delay=5, expects mac-command)".into(),
         dev_eui: dev.dev_eui,
         device_queue_items: vec![],
@@ -2570,7 +2636,7 @@ async fn test_lorawan_10_rx_delay() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -2665,7 +2731,7 @@ async fn test_lorawan_10_mac_commands() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink + device-status request downlink (FOpts)".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -2757,7 +2823,7 @@ async fn test_lorawan_10_mac_commands() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink + device-status request downlink (FOpts) + downlink payload"
                 .into(),
             dev_eui: dev.dev_eui,
@@ -2856,7 +2922,7 @@ async fn test_lorawan_10_mac_commands() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "RxTimingSetupAns is answered with an empty downlink".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -2944,7 +3010,7 @@ async fn test_lorawan_10_mac_commands() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -3066,7 +3132,7 @@ async fn test_lorawan_11_mac_commands() {
     )
     .unwrap();
 
-    let tests = vec![Test {
+    let tests = vec![UplinkTest {
         name: "uplink mac-command (encrypted fopts)".into(),
         dev_eui: dev.dev_eui,
         device_queue_items: vec![],
@@ -3141,7 +3207,7 @@ async fn test_lorawan_11_mac_commands() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -3234,7 +3300,7 @@ async fn test_lorawan_10_device_queue() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink + one unconfirmed downlink payload in queue".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -3312,7 +3378,7 @@ async fn test_lorawan_10_device_queue() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink + one unconfirmed downlink payload in queue (Class-B device / Class-B downlink only)".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -3361,7 +3427,7 @@ async fn test_lorawan_10_device_queue() {
                 assert::no_downlink_frame(),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink + two unconfirmed downlinks payload in queue".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![
@@ -3452,7 +3518,7 @@ async fn test_lorawan_10_device_queue() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink + one confirmed downlink payload in queue".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -3531,7 +3597,7 @@ async fn test_lorawan_10_device_queue() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink data + downlink payload which exceeds the max payload size (for dr 0)".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -3568,7 +3634,7 @@ async fn test_lorawan_10_device_queue() {
                 assert::integration_log(vec!["Device queue-item discarded because it exceeds the max. payload size".into()]),
             ],
         },
-        Test {
+        UplinkTest {
 			name: "unconfirmed uplink data + one unconfirmed downlink payload in queue (exactly max size for dr 0) + one mac command".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -3674,7 +3740,7 @@ async fn test_lorawan_10_device_queue() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -3764,7 +3830,7 @@ async fn test_lorawan_11_device_queue() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink + one unconfirmed downlink payload in queue".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -3842,7 +3908,7 @@ async fn test_lorawan_11_device_queue() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink + two unconfirmed downlinks payload in queue".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![
@@ -3933,7 +3999,7 @@ async fn test_lorawan_11_device_queue() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink + one confirmed downlink payload in queue".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -4012,7 +4078,7 @@ async fn test_lorawan_11_device_queue() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "unconfirmed uplink data + downlink payload which exceeds the max payload size (for dr 0)".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -4049,7 +4115,7 @@ async fn test_lorawan_11_device_queue() {
                 assert::integration_log(vec!["Device queue-item discarded because it exceeds the max. payload size".into()]),
             ],
         },
-        Test {
+        UplinkTest {
 			name: "unconfirmed uplink data + one unconfirmed downlink payload in queue (exactly max size for dr 0) + one mac command".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -4157,7 +4223,7 @@ async fn test_lorawan_11_device_queue() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -4265,7 +4331,7 @@ async fn test_lorawan_10_adr() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "adr triggered".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -4369,7 +4435,7 @@ async fn test_lorawan_10_adr() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "device has adr disabled".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -4403,7 +4469,7 @@ async fn test_lorawan_10_adr() {
                 assert::no_downlink_frame(),
             ],
         },
-        Test {
+        UplinkTest {
             name: "acknowledgement of pending adr request".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -4468,7 +4534,7 @@ async fn test_lorawan_10_adr() {
                 assert::enabled_uplink_channel_indices(dev.dev_eui, vec![0, 1, 2]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "negative acknowledgement of pending adr request".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -4533,7 +4599,7 @@ async fn test_lorawan_10_adr() {
                 assert::enabled_uplink_channel_indices(dev.dev_eui, vec![0, 1, 2]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "adr ack requested".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -4610,7 +4676,7 @@ async fn test_lorawan_10_adr() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "channel re-configuration triggered".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -4707,7 +4773,7 @@ async fn test_lorawan_10_adr() {
                 assert::enabled_uplink_channel_indices(dev.dev_eui, vec![0, 1, 2, 3, 4, 5, 6, 7]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "new channel re-configuration ack-ed".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -4770,7 +4836,7 @@ async fn test_lorawan_10_adr() {
                 assert::enabled_uplink_channel_indices(dev.dev_eui, vec![0, 1, 2]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "new channel re-configuration not ack-ed".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -4832,7 +4898,7 @@ async fn test_lorawan_10_adr() {
                 assert::mac_command_error_count(dev.dev_eui, lrwn::CID::LinkADRReq, 1),
             ],
         },
-        Test {
+        UplinkTest {
             name: "channel re-configuration and adr triggered".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -4934,7 +5000,7 @@ async fn test_lorawan_10_adr() {
             ],
         },
         // adr backoff triggered
-        Test {
+        UplinkTest {
             name: "adr backoff triggered".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -4991,7 +5057,7 @@ async fn test_lorawan_10_adr() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -5086,7 +5152,7 @@ async fn test_lorawan_10_device_status_request() {
     };
 
     let tests = vec![
-        Test {
+        UplinkTest {
             name: "must request device-status".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -5163,7 +5229,7 @@ async fn test_lorawan_10_device_status_request() {
                 ]),
             ],
         },
-        Test {
+        UplinkTest {
             name: "interval has not yet expired".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -5194,7 +5260,7 @@ async fn test_lorawan_10_device_status_request() {
             ],
         },
         // reporting device-status
-        Test {
+        UplinkTest {
             name: "reporting device-status".into(),
             dev_eui: dev.dev_eui,
             device_queue_items: vec![],
@@ -5260,7 +5326,7 @@ async fn test_lorawan_10_device_status_request() {
         )
         .await
         .unwrap();
-        run_test(tst).await;
+        test::run_test(tst).await;
     }
 }
 
@@ -5359,7 +5425,7 @@ async fn test_lorawan_11_receive_window_selection() {
     conf.regions[0].network.rx_window = 1;
     config::set(conf);
 
-    run_test(&Test {
+    test::run_test(&UplinkTest {
         name: "unconfirmed uplink with payload (rx1)".into(),
         dev_eui: dev.dev_eui,
         device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -5439,7 +5505,7 @@ async fn test_lorawan_11_receive_window_selection() {
     conf.regions[0].network.rx_window = 2;
     config::set(conf);
 
-    run_test(&Test {
+    test::run_test(&UplinkTest {
         name: "unconfirmed uplink with payload (rx2)".into(),
         dev_eui: dev.dev_eui,
         device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -5519,7 +5585,7 @@ async fn test_lorawan_11_receive_window_selection() {
     conf.regions[0].network.rx_window = 0;
     config::set(conf);
 
-    run_test(&Test {
+    test::run_test(&UplinkTest {
         name: "unconfirmed uplink with payload (rx1 + rx2)".into(),
         dev_eui: dev.dev_eui,
         device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -5628,7 +5694,7 @@ async fn test_lorawan_11_receive_window_selection() {
 
     uplink::helpers::set_uplink_modulation("eu868", &mut tx_info, 5).unwrap();
 
-    run_test(&Test {
+    test::run_test(&UplinkTest {
         name: "unconfirmed uplink with payload (rx1, payload exceeds rx2 limit)".into(),
         dev_eui: dev.dev_eui,
         device_queue_items: vec![device_queue::DeviceQueueItem {
@@ -5733,60 +5799,4 @@ async fn test_lorawan_11_receive_window_selection() {
         ],
     })
     .await;
-}
-
-async fn run_test(t: &Test) {
-    println!("> {}", t.name);
-    reset_redis().await.unwrap();
-
-    integration::set_mock().await;
-    gateway_backend::set_backend("eu868", Box::new(gateway_backend::mock::Backend {})).await;
-
-    integration::mock::reset().await;
-    gateway_backend::mock::reset().await;
-
-    device_queue::flush_for_dev_eui(&t.dev_eui).await.unwrap();
-    device::partial_update(
-        t.dev_eui,
-        &device::DeviceChangeset {
-            device_session: Some(
-                t.device_session
-                    .as_ref()
-                    .map(fields::DeviceSession::from)
-                    .clone(),
-            ),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    if let Some(f) = &t.before_func {
-        f().await;
-    }
-
-    for qi in &t.device_queue_items {
-        let _ = device_queue::enqueue_item(qi.clone()).await.unwrap();
-    }
-
-    uplink::handle_uplink(
-        CommonName::EU868,
-        "eu868",
-        Uuid::new_v4(),
-        gw::UplinkFrameSet {
-            phy_payload: t.phy_payload.to_vec().unwrap(),
-            tx_info: Some(t.tx_info.clone()),
-            rx_info: vec![t.rx_info.clone()],
-        },
-    )
-    .await
-    .unwrap();
-
-    for assert in &t.assert {
-        assert().await;
-    }
-
-    if let Some(f) = &t.after_func {
-        f().await;
-    }
 }
