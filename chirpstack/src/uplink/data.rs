@@ -1122,9 +1122,6 @@ impl Data {
         } else {
             return Err(anyhow!("Expected MacPayload"));
         };
-        if !mac.fhdr.f_ctrl.ack {
-            return Ok(());
-        }
 
         info!("Handling uplink ack");
 
@@ -1135,6 +1132,10 @@ impl Data {
         let ts: DateTime<Utc> =
             helpers::get_rx_timestamp(&self.uplink_frame_set.rx_info_set).into();
 
+        // A frame is ACKed or NACKed when the device sends a frame after a pending TX to device
+        // in order to quickly notify the application and avoid blocking the queue.
+        // This is because a device that didn't receive a downlink will always send uplinks with
+        // ACK=false until a new DL is received.
         let qi = match device_queue::get_pending_for_dev_eui(&dev.dev_eui).await {
             Ok(v) => v,
             Err(e) => {
@@ -1168,7 +1169,7 @@ impl Data {
                     tags,
                 }),
                 queue_item_id: qi.id.to_string(),
-                acknowledged: true,
+                acknowledged: mac.fhdr.f_ctrl.ack,
                 f_cnt_down: qi.f_cnt_down.unwrap_or(0) as u32,
             },
         )
