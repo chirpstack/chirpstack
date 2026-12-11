@@ -1420,6 +1420,19 @@ pub mod test {
             get_resp.get_ref().device
         );
 
+        // set app-layer params (e.g. set by a FUOTA deployment)
+        device::partial_update(
+            EUI64::from_str("0102030405060708").unwrap(),
+            &device::DeviceChangeset {
+                app_layer_params: Some(fields::device::AppLayerParams {
+                    ts004_session_cnt: [3, 0, 0, 0],
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
         // update
         let update_req = get_request(
             &u.id,
@@ -1435,6 +1448,12 @@ pub mod test {
             },
         );
         let _ = service.update(update_req).await.unwrap();
+
+        // the app-layer params must not be reset by the update
+        let d = device::get(&EUI64::from_str("0102030405060708").unwrap())
+            .await
+            .unwrap();
+        assert_eq!([3, 0, 0, 0], d.app_layer_params.ts004_session_cnt);
 
         // get
         let get_req = get_request(
