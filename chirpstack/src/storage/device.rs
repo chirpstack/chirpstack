@@ -583,6 +583,8 @@ pub async fn get_for_phypayload(
     Err(Error::InvalidMIC)
 }
 
+// Note: this does not update the app_layer_params. These are managed by the app-layer
+// implementations (e.g. FUOTA) through partial_update, as they are not part of the API.
 pub async fn update(d: Device) -> Result<Device, Error> {
     d.validate()?;
 
@@ -598,7 +600,6 @@ pub async fn update(d: Device) -> Result<Device, Error> {
             device::tags.eq(&d.tags),
             device::variables.eq(&d.variables),
             device::join_eui.eq(&d.join_eui),
-            device::app_layer_params.eq(&d.app_layer_params),
         ))
         .get_result(&mut get_async_db_conn().await?)
         .await
