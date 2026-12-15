@@ -661,7 +661,7 @@ impl PhyPayload {
     /// Set the join-request MIC.
     #[cfg(feature = "crypto")]
     pub fn set_join_request_mic(&mut self, key: &AES128Key) -> Result<()> {
-        self.mic = Some(self.calculate_upink_join_mic(key)?);
+        self.mic = Some(self.calculate_uplink_join_mic(key)?);
         Ok(())
     }
 
@@ -669,7 +669,7 @@ impl PhyPayload {
     #[cfg(feature = "crypto")]
     pub fn validate_join_request_mic(&self, key: &AES128Key) -> Result<bool> {
         if let Some(v) = self.mic {
-            let mic = self.calculate_upink_join_mic(key)?;
+            let mic = self.calculate_uplink_join_mic(key)?;
             return Ok(v == mic);
         }
 
@@ -1044,7 +1044,7 @@ impl PhyPayload {
     }
 
     #[cfg(feature = "crypto")]
-    fn calculate_upink_join_mic(&self, key: &AES128Key) -> Result<[u8; 4]> {
+    fn calculate_uplink_join_mic(&self, key: &AES128Key) -> Result<[u8; 4]> {
         // mic bytes
         let mut mic_bytes = Vec::new();
 
