@@ -524,7 +524,9 @@ pub async fn list(
         q = q
             .order_by(device_profile_vendor::name.asc().nulls_first())
             .then_order_by(device_profile_device::name.asc().nulls_first())
-            .then_order_by(device_profile::name);
+            .then_order_by(device_profile::name)
+            .then_order_by(device_profile::region.asc())
+            .then_order_by(device_profile::firmware_version.desc());
     }
 
     #[cfg(feature = "sqlite")]
@@ -532,7 +534,9 @@ pub async fn list(
         q = q
             .order_by(device_profile_vendor::name)
             .then_order_by(device_profile_device::name)
-            .then_order_by(device_profile::name);
+            .then_order_by(device_profile::name)
+            .then_order_by(device_profile::region.asc())
+            .then_order_by(device_profile::firmware_version.desc());
     }
 
     let items = q
@@ -955,5 +959,161 @@ pub mod test {
         // delete vendor
         delete_vendor(vendor.id.into()).await.unwrap();
         assert!(delete_vendor(vendor.id.into()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_device_profile_list_ordering() {
+        let _guard = test::prepare().await;
+        let vendor = upsert_vendor(Vendor {
+            name: "test-vendor".into(),
+            vendor_id: 123,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let device = upsert_device(Device {
+            name: "test-device".into(),
+            vendor_id: vendor.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for (region, firmware_version) in [
+            (CommonName::US915, "1.00.00"),
+            (CommonName::EU868, "1.00.00"),
+            (CommonName::US915, "2.00.00"),
+            (CommonName::EU868, "2.00.00"),
+        ] {
+            create(DeviceProfile {
+                name: "test-device".into(),
+                device_id: Some(device.id),
+                region,
+                firmware_version: firmware_version.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        let profiles = list(10, 0, &Filters::default()).await.unwrap();
+
+        let actual: Vec<_> = profiles
+            .iter()
+            .map(|p| (p.region, p.firmware_version.as_str()))
+            .collect();
+
+        assert_eq!(
+            vec![
+                (CommonName::EU868, "2.00.00"),
+                (CommonName::EU868, "1.00.00"),
+                (CommonName::US915, "2.00.00"),
+                (CommonName::US915, "1.00.00"),
+            ],
+            actual
+        );
+    }
+    #[tokio::test]
+    async fn test_device_profile_list_pagination() {
+        let _guard = test::prepare().await;
+
+        let vendor_a = upsert_vendor(Vendor {
+            name: "Vendor A".into(),
+            vendor_id: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let vendor_b = upsert_vendor(Vendor {
+            name: "Vendor B".into(),
+            vendor_id: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let device_a = upsert_device(Device {
+            name: "Device A".into(),
+            vendor_id: vendor_a.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let device_b = upsert_device(Device {
+            name: "Device B".into(),
+            vendor_id: vendor_a.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let device_c = upsert_device(Device {
+            name: "Device A".into(),
+            vendor_id: vendor_b.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Profiles in their expected sorting order.
+        let profiles = [
+            (device_a.id, "Profile A", CommonName::EU868, "2.00.00"),
+            (device_a.id, "Profile A", CommonName::EU868, "1.00.00"),
+            (device_a.id, "Profile A", CommonName::US915, "2.00.00"),
+            (device_a.id, "Profile A", CommonName::US915, "1.00.00"),
+            (device_a.id, "Profile B", CommonName::EU868, "3.00.00"),
+            (device_b.id, "Profile A", CommonName::EU868, "3.00.00"),
+            (device_c.id, "Profile A", CommonName::EU868, "3.00.00"),
+        ];
+
+        let mut expected_ids = Vec::new();
+
+        // Insert profiles in reverse order.
+        for (device_id, name, region, firmware_version) in profiles.into_iter().rev() {
+            let dp = create(DeviceProfile {
+                name: name.into(),
+                device_id: Some(device_id),
+                region,
+                firmware_version: firmware_version.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            expected_ids.push(dp.id);
+        }
+
+        expected_ids.reverse();
+
+        let filters = Filters::default();
+
+        // Verify the complete ordering.
+        let items = list(10, 0, &filters).await.unwrap();
+
+        let actual_ids: Vec<_> = items.iter().map(|p| p.id).collect();
+
+        assert_eq!(expected_ids, actual_ids);
+
+        // Verify pagination against the expected ordering.
+        for offset in [0, 2, 4, 6, 8] {
+            let items = list(2, offset, &filters).await.unwrap();
+
+            let actual_ids: Vec<_> = items.iter().map(|p| p.id).collect();
+
+            let expected_page: Vec<_> = expected_ids
+                .iter()
+                .skip(offset as usize)
+                .take(2)
+                .copied()
+                .collect();
+
+            assert_eq!(
+                expected_page, actual_ids,
+                "Unexpected page at offset {offset}"
+            );
+        }
     }
 }
