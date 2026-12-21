@@ -643,6 +643,7 @@ impl DeviceProfileService for DeviceProfile {
         let filters = device_profile::Filters {
             global_only: req.global_only,
             tenant_only: req.tenant_only,
+            exclude_vendor: req.exclude_vendor,
             tenant_id: if !req.global_only { tenant_id } else { None },
             device_id: if req.global_only { device_id } else { None },
             search: if req.search.is_empty() {
@@ -1307,6 +1308,77 @@ pub mod test {
         assert_eq!(1, list_resp.total_count);
         assert_eq!(1, list_resp.result.len());
         assert_eq!(dp_id.to_string(), list_resp.result[0].id);
+    }
+
+    #[tokio::test]
+    async fn test_device_profile_list_exclude_vendor() {
+        let _guard = test::prepare().await;
+        let admin = create_admin_user().await;
+        let service = DeviceProfile::new(RequestValidator::new());
+
+        // global, non-vendor device-profile
+        let create_resp = service
+            .create(get_request(&admin.id, create_dp_request("", "global-dp")))
+            .await
+            .unwrap();
+        let dp_id = create_resp.get_ref().id.clone();
+
+        // global vendor device-profile (device_id set)
+        let vendor = device_profile::upsert_vendor(device_profile::Vendor {
+            name: "test-vendor".into(),
+            vendor_id: 123,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let device = device_profile::upsert_device(device_profile::Device {
+            name: "test-device".into(),
+            vendor_id: vendor.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let vendor_dp = device_profile::create(device_profile::DeviceProfile {
+            name: "vendor-dp".into(),
+            device_id: Some(device.id),
+            vendor_profile_id: 456,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // without exclude_vendor: both global profiles
+        let resp = service
+            .list(get_request(
+                &admin.id,
+                api::ListDeviceProfilesRequest {
+                    global_only: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(2, resp.get_ref().total_count);
+        assert_eq!(2, resp.get_ref().result.len());
+
+        // with exclude_vendor: only the non-vendor global profile
+        let resp = service
+            .list(get_request(
+                &admin.id,
+                api::ListDeviceProfilesRequest {
+                    global_only: true,
+                    exclude_vendor: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(1, resp.get_ref().total_count);
+        assert_eq!(1, resp.get_ref().result.len());
+        assert_eq!(dp_id, resp.get_ref().result[0].id);
+        assert_ne!(vendor_dp.id.to_string(), resp.get_ref().result[0].id);
     }
 
     #[tokio::test]

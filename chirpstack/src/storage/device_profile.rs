@@ -228,6 +228,7 @@ pub struct Filters {
     pub device_id: Option<Uuid>,
     pub global_only: bool,
     pub tenant_only: bool,
+    pub exclude_vendor: bool,
 }
 
 #[derive(Default, Clone)]
@@ -414,6 +415,10 @@ pub async fn get_count(filters: &Filters) -> Result<i64, Error> {
         q = q.filter(device_profile::tenant_id.is_null());
     }
 
+    if filters.exclude_vendor {
+        q = q.filter(device_profile::device_id.is_null());
+    }
+
     if let Some(search) = &filters.search {
         #[cfg(feature = "postgres")]
         {
@@ -494,6 +499,10 @@ pub async fn list(
 
     if filters.global_only {
         q = q.filter(device_profile::tenant_id.is_null());
+    }
+
+    if filters.exclude_vendor {
+        q = q.filter(device_profile::device_id.is_null());
     }
 
     if let Some(search) = &filters.search {
@@ -796,6 +805,7 @@ pub mod test {
                     device_id: None,
                     global_only: false,
                     tenant_only: false,
+                    exclude_vendor: false,
                 },
                 dps: vec![&dp, &vendor_dp],
                 count: 2,
@@ -809,6 +819,7 @@ pub mod test {
                     device_id: None,
                     global_only: false,
                     tenant_only: true,
+                    exclude_vendor: false,
                 },
                 dps: vec![&dp],
                 count: 1,
@@ -822,6 +833,7 @@ pub mod test {
                     device_id: None,
                     global_only: true,
                     tenant_only: false,
+                    exclude_vendor: false,
                 },
                 dps: vec![&vendor_dp],
                 count: 1,
@@ -835,6 +847,7 @@ pub mod test {
                     device_id: None,
                     global_only: false,
                     tenant_only: false,
+                    exclude_vendor: false,
                 },
                 dps: vec![],
                 count: 0,
@@ -848,6 +861,7 @@ pub mod test {
                     device_id: None,
                     global_only: false,
                     tenant_only: false,
+                    exclude_vendor: false,
                 },
                 dps: vec![&dp],
                 count: 1,
@@ -861,6 +875,7 @@ pub mod test {
                     device_id: None,
                     global_only: false,
                     tenant_only: false,
+                    exclude_vendor: false,
                 },
                 dps: vec![&dp, &vendor_dp],
                 count: 2,
@@ -874,6 +889,7 @@ pub mod test {
                     device_id: None,
                     global_only: false,
                     tenant_only: true,
+                    exclude_vendor: false,
                 },
                 dps: vec![&dp],
                 count: 1,
@@ -887,6 +903,7 @@ pub mod test {
                     device_id: Some(device.id.into()),
                     global_only: false,
                     tenant_only: false,
+                    exclude_vendor: false,
                 },
                 dps: vec![&vendor_dp],
                 count: 1,
@@ -900,6 +917,7 @@ pub mod test {
                     device_id: None,
                     global_only: false,
                     tenant_only: false,
+                    exclude_vendor: false,
                 },
                 dps: vec![&vendor_dp],
                 count: 1,
@@ -913,6 +931,7 @@ pub mod test {
                     device_id: None,
                     global_only: false,
                     tenant_only: true,
+                    exclude_vendor: false,
                 },
                 dps: vec![],
                 count: 0,
@@ -938,6 +957,80 @@ pub mod test {
                     .collect::<String>()
             );
         }
+
+        // exclude_vendor: requires a global (tenant_id NULL) profile that is not a vendor profile.
+        let global_dp = create(DeviceProfile {
+            name: "global-dp".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let exclude_vendor_tests = vec![
+            // exclude_vendor only: all non-vendor profiles (global and tenant).
+            FilterTest {
+                filters: Filters {
+                    exclude_vendor: true,
+                    ..Default::default()
+                },
+                dps: vec![&global_dp, &dp],
+                count: 2,
+                limit: 10,
+                offset: 0,
+            },
+            // global_only + exclude_vendor: only the non-vendor global profile.
+            FilterTest {
+                filters: Filters {
+                    global_only: true,
+                    exclude_vendor: true,
+                    ..Default::default()
+                },
+                dps: vec![&global_dp],
+                count: 1,
+                limit: 10,
+                offset: 0,
+            },
+            // global_only without exclude_vendor: both global profiles (vendor included).
+            FilterTest {
+                filters: Filters {
+                    global_only: true,
+                    ..Default::default()
+                },
+                dps: vec![&global_dp, &vendor_dp],
+                count: 2,
+                limit: 10,
+                offset: 0,
+            },
+            // pagination: count is independent of limit/offset.
+            FilterTest {
+                filters: Filters {
+                    global_only: true,
+                    exclude_vendor: true,
+                    ..Default::default()
+                },
+                dps: vec![],
+                count: 1,
+                limit: 10,
+                offset: 1,
+            },
+        ];
+
+        for (i, tst) in exclude_vendor_tests.iter().enumerate() {
+            println!("EXCLUDE_VENDOR TEST: {}", i);
+            let count = get_count(&tst.filters).await.unwrap() as usize;
+            assert_eq!(tst.count, count);
+
+            let items = list(tst.limit, tst.offset, &tst.filters).await.unwrap();
+            assert_eq!(
+                tst.dps
+                    .iter()
+                    .map(|dp| dp.id.to_string())
+                    .collect::<String>(),
+                items.iter().map(|dp| dp.id.to_string()).collect::<String>()
+            );
+        }
+
+        delete(&global_dp.id).await.unwrap();
 
         // get by vendor id and vendor profile id.
         let dp = get_by_profile_id(123, 456).await.unwrap();

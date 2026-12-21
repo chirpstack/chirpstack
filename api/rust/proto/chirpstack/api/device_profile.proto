@@ -676,6 +676,11 @@ message ListDeviceProfilesRequest {
 
   // Only list device-profiles matching the tenant_id.
   bool tenant_only = 7;
+
+  // Exclude device-profiles linked to a vendor device (e.g. imported from
+  // the device-profile repository). Combined with global_only, this lists
+  // only the global device-profiles that are not vendor device-profiles.
+  bool exclude_vendor = 8;
 }
 
 message ListDeviceProfilesResponse {

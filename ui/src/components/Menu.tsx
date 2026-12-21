@@ -96,8 +96,8 @@ function SideMenu() {
       setSelectedKey("ns-api-keys");
     }
 
-    // ns device-profile templates
-    if (/\/device-profiles\/vendors.*/g.exec(path)) {
+    // ns device-profiles
+    if (/\/device-profiles.*/g.exec(path)) {
       setSelectedKey("ns-device-profiles");
     }
 
@@ -192,7 +192,7 @@ function SideMenu() {
         {
           key: "ns-device-profiles",
           icon: <ControlOutlined />,
-          label: <Link to="/device-profiles/vendors">Device Profiles</Link>,
+          label: <Link to="/device-profiles">Device Profiles</Link>,
         },
         {
           key: "ns-regions",
