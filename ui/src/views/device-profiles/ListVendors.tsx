@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router";
 
-import { Space, Button } from "antd";
 import type { ColumnsType } from "antd/es/table";
 
 import type {
@@ -46,14 +45,7 @@ function ListDeviceProfileVendors() {
     });
   };
 
-  return (
-    <Space orientation="vertical" style={{ width: "100%" }} size="large">
-      <a href="https://github.com/chirpstack/chirpstack-device-profiles" target="_blank" style={{ float: "right" }}>
-        <Button type="primary">Add vendor</Button>
-      </a>
-      <DataTable columns={columns} getPage={getPage} rowKey="id" refreshKey={refreshKey} />
-    </Space>
-  );
+  return <DataTable columns={columns} getPage={getPage} rowKey="id" refreshKey={refreshKey} />;
 }
 
 export default ListDeviceProfileVendors;

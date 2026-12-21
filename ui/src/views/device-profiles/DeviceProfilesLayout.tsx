@@ -1,6 +1,6 @@
 import { Route, Routes, Link, useLocation } from "react-router";
 
-import { Space, Breadcrumb, Card, Menu } from "antd";
+import { Space, Breadcrumb, Card, Menu, Button } from "antd";
 import type { MenuProps } from "antd";
 
 import ListGlobalDeviceProfiles from "./ListGlobalDeviceProfiles";
@@ -25,6 +25,24 @@ function DeviceProfilesLayout() {
       <PageHeader
         breadcrumbRender={() => <Breadcrumb items={[{ title: "Network Server" }, { title: "Device Profiles" }]} />}
         title="Device profiles"
+        extra={
+          tab === "vendors"
+            ? [
+                <a
+                  key="add-vendor"
+                  href="https://github.com/chirpstack/chirpstack-device-profiles"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <Button type="primary">Add vendor</Button>
+                </a>,
+              ]
+            : [
+                <Button type="primary" key="add-device-profile">
+                  <Link to="/device-profiles/create">Add device profile</Link>
+                </Button>,
+              ]
+        }
       />
       <Card>
         <Menu mode="horizontal" selectedKeys={[tab]} style={{ marginBottom: 24 }} items={menuItems}></Menu>

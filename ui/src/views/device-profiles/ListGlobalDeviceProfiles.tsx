@@ -1,6 +1,5 @@
 import { Link } from "react-router";
 
-import { Space, Button } from "antd";
 import type { ColumnsType } from "antd/es/table";
 
 import type {
@@ -92,14 +91,7 @@ function ListGlobalDeviceProfiles() {
     });
   };
 
-  return (
-    <Space orientation="vertical" style={{ width: "100%" }} size="large">
-      <Button type="primary" style={{ float: "right" }}>
-        <Link to="/device-profiles/create">Add device profile</Link>
-      </Button>
-      <DataTable columns={columns} getPage={getPage} rowKey="id" />
-    </Space>
-  );
+  return <DataTable columns={columns} getPage={getPage} rowKey="id" />;
 }
 
 export default ListGlobalDeviceProfiles;
