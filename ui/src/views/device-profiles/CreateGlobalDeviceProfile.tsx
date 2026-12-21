@@ -16,7 +16,7 @@ import PageHeader from "../../components/PageHeader";
 
 function CreateGlobalDeviceProfile() {
   const navigate = useNavigate();
-  useTitle("Network Server", "Device Profiles", "Global", "Add");
+  useTitle("Network Server", "Device Profiles", "Add");
 
   const onFinish = (obj: DeviceProfile) => {
     // An empty tenant id creates a global device profile.
@@ -26,7 +26,7 @@ function CreateGlobalDeviceProfile() {
     req.setDeviceProfile(obj);
 
     DeviceProfileStore.create(req, (_resp: CreateDeviceProfileResponse) => {
-      void navigate("/device-profiles/global");
+      void navigate("/device-profiles");
     });
   };
 
@@ -39,13 +39,12 @@ function CreateGlobalDeviceProfile() {
           <Breadcrumb
             items={[
               { title: "Network Server" },
-              { title: "Device Profiles" },
-              { title: <Link to="/device-profiles/global">Global</Link> },
-              { title: "Add" },
+              { title: <Link to="/device-profiles">Device Profiles</Link> },
+              { title: "Add device profile" },
             ]}
           />
         )}
-        title="Add global device profile"
+        title="Add device profile"
       />
       <Card>
         <DeviceProfileForm initialValues={deviceProfile} onFinish={onFinish} />

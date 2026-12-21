@@ -24,7 +24,7 @@ function EditGlobalDeviceProfile() {
   const navigate = useNavigate();
   const [deviceProfile, setDeviceProfile] = useState<DeviceProfile | undefined>(undefined);
   const { deviceProfileId } = useParams();
-  useTitle("Network Server", "Device Profiles", "Global", deviceProfile?.getName());
+  useTitle("Network Server", "Device Profiles", deviceProfile?.getName());
 
   useEffect(() => {
     const req = new GetDeviceProfileRequest();
@@ -40,7 +40,7 @@ function EditGlobalDeviceProfile() {
     req.setDeviceProfile(obj);
 
     DeviceProfileStore.update(req, () => {
-      void navigate("/device-profiles/global");
+      void navigate("/device-profiles");
     });
   };
 
@@ -49,7 +49,7 @@ function EditGlobalDeviceProfile() {
     req.setId(deviceProfileId!);
 
     DeviceProfileStore.delete(req, () => {
-      void navigate("/device-profiles/global");
+      void navigate("/device-profiles");
     });
   };
 
@@ -68,8 +68,7 @@ function EditGlobalDeviceProfile() {
           <Breadcrumb
             items={[
               { title: "Network Server" },
-              { title: "Device Profiles" },
-              { title: <Link to="/device-profiles/global">Global</Link> },
+              { title: <Link to="/device-profiles">Device Profiles</Link> },
               { title: dp.getName() },
             ]}
           />

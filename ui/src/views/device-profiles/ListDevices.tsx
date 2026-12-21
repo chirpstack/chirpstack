@@ -74,7 +74,7 @@ function ListDeviceProfileDevices(props: IProps) {
           <Breadcrumb
             items={[
               { title: "Network Server" },
-              { title: "Device Profiles" },
+              { title: <Link to="/device-profiles">Device Profiles</Link> },
               { title: <Link to={`/device-profiles/vendors`}>Vendors</Link> },
               { title: props.vendor.getName() },
             ]}

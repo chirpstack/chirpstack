@@ -1,6 +1,6 @@
 import { Link } from "react-router";
 
-import { Space, Breadcrumb, Button } from "antd";
+import { Space, Button } from "antd";
 import type { ColumnsType } from "antd/es/table";
 
 import type {
@@ -15,7 +15,6 @@ import type { GetPageCallbackFunc } from "../../components/DataTable";
 import DataTable from "../../components/DataTable";
 import DeviceProfileStore from "../../stores/DeviceProfileStore";
 import { useTitle } from "../helpers";
-import PageHeader from "../../components/PageHeader";
 
 const yesNo = (v: boolean) => (v ? "yes" : "no");
 
@@ -27,7 +26,7 @@ function ListGlobalDeviceProfiles() {
       title: "Name",
       dataIndex: "name",
       key: "name",
-      render: (text, record) => <Link to={`/device-profiles/global/${record.id}/edit`}>{text}</Link>,
+      render: (text, record) => <Link to={`/device-profiles/${record.id}/edit`}>{text}</Link>,
     },
     {
       title: "Region",
@@ -95,17 +94,9 @@ function ListGlobalDeviceProfiles() {
 
   return (
     <Space orientation="vertical" style={{ width: "100%" }} size="large">
-      <PageHeader
-        breadcrumbRender={() => (
-          <Breadcrumb items={[{ title: "Network Server" }, { title: "Device Profiles" }, { title: "Global" }]} />
-        )}
-        title="Global device profiles"
-        extra={[
-          <Button type="primary" key="add-device-profile">
-            <Link to="/device-profiles/global/create">Add device profile</Link>
-          </Button>,
-        ]}
-      />
+      <Button type="primary" style={{ float: "right" }}>
+        <Link to="/device-profiles/create">Add device profile</Link>
+      </Button>
       <DataTable columns={columns} getPage={getPage} rowKey="id" />
     </Space>
   );
