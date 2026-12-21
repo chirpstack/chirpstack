@@ -36,6 +36,9 @@ import RegionDetails from "./views/regions/RegionDetails";
 // device-profiles
 import ListDeviceProfileVendors from "./views/device-profiles/ListVendors";
 import VendorLoader from "./views/device-profiles/VendorLoader";
+import ListGlobalDeviceProfiles from "./views/device-profiles/ListGlobalDeviceProfiles";
+import CreateGlobalDeviceProfile from "./views/device-profiles/CreateGlobalDeviceProfile";
+import EditGlobalDeviceProfile from "./views/device-profiles/EditGlobalDeviceProfile";
 
 // stores
 import SessionStore from "./stores/SessionStore";
@@ -95,6 +98,10 @@ function App() {
 
                   <Route path="/api-keys" element={<ListAdminApiKeys />} />
                   <Route path="/api-keys/create" element={<CreateAdminApiKey />} />
+
+                  <Route path="/device-profiles/global" element={<ListGlobalDeviceProfiles />} />
+                  <Route path="/device-profiles/global/create" element={<CreateGlobalDeviceProfile />} />
+                  <Route path="/device-profiles/global/:deviceProfileId/edit" element={<EditGlobalDeviceProfile />} />
 
                   <Route path="/device-profiles/vendors" element={<ListDeviceProfileVendors />} />
                   <Route path="/device-profiles/vendors/:vendorId/*" element={<VendorLoader />} />

@@ -14,6 +14,7 @@ import {
   AppstoreOutlined,
   CompassOutlined,
   RadarChartOutlined,
+  GlobalOutlined,
 } from "@ant-design/icons";
 
 import type { GetTenantResponse, ListTenantsResponse } from "@chirpstack/chirpstack-api-grpc-web/api/tenant_pb";
@@ -99,6 +100,11 @@ function SideMenu() {
     // ns device-profile templates
     if (/\/device-profiles\/vendors.*/g.exec(path)) {
       setSelectedKey("ns-device-profiles");
+    }
+
+    // ns global device-profiles
+    if (/\/device-profiles\/global.*/g.exec(path)) {
+      setSelectedKey("ns-global-device-profiles");
     }
 
     if (/\/regions.*/g.exec(path)) {
@@ -193,6 +199,11 @@ function SideMenu() {
           key: "ns-device-profiles",
           icon: <ControlOutlined />,
           label: <Link to="/device-profiles/vendors">Device Profiles</Link>,
+        },
+        {
+          key: "ns-global-device-profiles",
+          icon: <GlobalOutlined />,
+          label: <Link to="/device-profiles/global">Global Device Profiles</Link>,
         },
         {
           key: "ns-regions",
