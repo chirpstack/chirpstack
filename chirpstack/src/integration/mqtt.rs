@@ -125,6 +125,10 @@ impl<'a> Integration<'a> {
             mqtt_opts.set_transport(Transport::tls_with_config(client_conf.into()));
         }
 
+        // Without an upper limit, rumqttc sizes its outgoing in-flight table for 65535 publishes (~14 MB on
+        // 64-bit, ~10 MB on 32-bit), whatever Receive Maximum the broker announces. Mosquitto announces 20.
+        mqtt_opts.set_outgoing_inflight_upper_limit(20);
+
         let (client, mut eventloop) = AsyncClient::new(mqtt_opts, conf.channel_capacity);
 
         let i = Integration {
