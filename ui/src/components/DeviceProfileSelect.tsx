@@ -44,6 +44,7 @@ function DeviceProfileSelect(props: IProps) {
   const [dpOptions, setDpOptions] = useState<CascaderOption[]>([
     { label: "Tenant", value: "tenant", isLeaf: false, type: "init" },
     { label: "Vendor", value: "vendor", isLeaf: false, type: "init" },
+    { label: "Global", value: "global", isLeaf: false, type: "init" },
   ]);
 
   useEffect(() => {
@@ -138,6 +139,27 @@ function DeviceProfileSelect(props: IProps) {
               });
             });
           });
+        } else if (dp.getTenantId() === "") {
+          // Global (non-vendor) device-profile
+          const req = new ListDeviceProfilesRequest();
+          req.setGlobalOnly(true);
+          req.setExcludeVendor(true);
+          req.setLimit(9999);
+
+          DeviceProfileStore.list(req, (resp: ListDeviceProfilesResponse) => {
+            dpOptions[2].children = resp.getResultList().map(v => {
+              return {
+                type: "profile",
+                label: v.getName(),
+                value: v.getId(),
+                isLeaf: true,
+              };
+            });
+
+            setDpOptions([...dpOptions]);
+          });
+
+          form.setFieldValue(props.name, ["global", dp.getId()]);
         } else if (dp !== undefined) {
           const req = new ListDeviceProfilesRequest();
           req.setTenantId(props.tenant.getId());
@@ -190,6 +212,24 @@ function DeviceProfileSelect(props: IProps) {
       const req = new ListDeviceProfilesRequest();
       req.setTenantId(props.tenant.getId());
       req.setTenantOnly(true);
+      req.setLimit(9999);
+
+      DeviceProfileStore.list(req, (resp: ListDeviceProfilesResponse) => {
+        targetOption.children = resp.getResultList().map(v => {
+          return {
+            type: "profile",
+            label: v.getName(),
+            value: v.getId(),
+            isLeaf: true,
+          };
+        });
+
+        setDpOptions([...dpOptions]);
+      });
+    } else if (targetOption.type === "init" && targetOption.value === "global") {
+      const req = new ListDeviceProfilesRequest();
+      req.setGlobalOnly(true);
+      req.setExcludeVendor(true);
       req.setLimit(9999);
 
       DeviceProfileStore.list(req, (resp: ListDeviceProfilesResponse) => {
