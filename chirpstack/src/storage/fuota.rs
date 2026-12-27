@@ -471,10 +471,15 @@ pub async fn get_devices(
         .map_err(|e| Error::from_diesel(e, "".into()))
 }
 
+// Returns the device entry of the most recently started FUOTA deployment. Deployments that have not
+// been started are ignored, as the same device can be part of multiple deployments.
 pub async fn get_latest_device_by_dev_eui(dev_eui: EUI64) -> Result<FuotaDeploymentDevice, Error> {
-    fuota_deployment_device::dsl::fuota_deployment_device
+    fuota_deployment_device::table
+        .inner_join(fuota_deployment::table)
+        .select(fuota_deployment_device::all_columns)
         .filter(fuota_deployment_device::dsl::dev_eui.eq(&dev_eui))
-        .order_by(fuota_deployment_device::created_at.desc())
+        .filter(fuota_deployment::dsl::started_at.is_not_null())
+        .order_by(fuota_deployment::dsl::started_at.desc())
         .first(&mut get_async_db_conn().await?)
         .await
         .map_err(|e| Error::from_diesel(e, dev_eui.to_string()))
@@ -1121,6 +1126,84 @@ mod test {
             .await
             .unwrap();
         assert_eq!(0, get_device_count(d.id.into()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_get_latest_device_by_dev_eui() {
+        let _guard = test::prepare().await;
+
+        let t = tenant::create(tenant::Tenant {
+            name: "test-tenant".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let app = application::create(application::Application {
+            name: "test-app".into(),
+            tenant_id: t.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let dp = device_profile::create(device_profile::DeviceProfile {
+            tenant_id: Some(t.id),
+            name: "test-dp".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let dev = device::create(device::Device {
+            application_id: app.id,
+            device_profile_id: dp.id,
+            name: "test-device".into(),
+            dev_eui: EUI64::from_be_bytes([1, 2, 3, 4, 5, 6, 7, 8]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // two deployments containing the same device
+        let mut deployments = Vec::new();
+        for name in ["test-fuota-deployment-1", "test-fuota-deployment-2"] {
+            let d = create_deployment(FuotaDeployment {
+                application_id: app.id,
+                device_profile_id: dp.id,
+                name: name.into(),
+                payload: vec![1, 2, 3],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            add_devices(d.id.into(), vec![dev.dev_eui]).await.unwrap();
+            deployments.push(d);
+        }
+        let mut d2 = deployments.pop().unwrap();
+        let mut d1 = deployments.pop().unwrap();
+
+        // none of the deployments has been started
+        assert!(get_latest_device_by_dev_eui(dev.dev_eui).await.is_err());
+
+        // only the first deployment has been started
+        let now = Utc::now();
+        d1.started_at = Some(now);
+        let d1 = update_deployment(d1).await.unwrap();
+        let fuota_d = get_latest_device_by_dev_eui(dev.dev_eui).await.unwrap();
+        assert_eq!(d1.id, fuota_d.fuota_deployment_id);
+
+        // the second deployment was started before the first deployment
+        d2.started_at = Some(now - Duration::hours(1));
+        let mut d2 = update_deployment(d2).await.unwrap();
+        let fuota_d = get_latest_device_by_dev_eui(dev.dev_eui).await.unwrap();
+        assert_eq!(d1.id, fuota_d.fuota_deployment_id);
+
+        // the second deployment was started after the first deployment
+        d2.started_at = Some(now + Duration::hours(1));
+        let d2 = update_deployment(d2).await.unwrap();
+        let fuota_d = get_latest_device_by_dev_eui(dev.dev_eui).await.unwrap();
+        assert_eq!(d2.id, fuota_d.fuota_deployment_id);
     }
 
     #[tokio::test]
