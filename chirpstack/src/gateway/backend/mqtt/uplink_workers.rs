@@ -2,36 +2,77 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::LazyLock;
 
 use anyhow::Result;
-use chirpstack_api::gw::UplinkFrame;
+use chirpstack_api::gw::{UplinkFrame, UplinkFrameSet};
 use lrwn::{FType, MHDR, region::CommonName};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tracing::{error, info};
 
 use crate::{config, uplink};
 
-type Uplink = (CommonName, String, UplinkFrame);
+type Report = (CommonName, String, UplinkFrame);
+type Collection = JoinHandle<Result<Uplink>>;
+type Uplink = (CommonName, String, UplinkFrameSet);
 const QUEUE_SIZE: usize = 128;
 
-static WORKERS: LazyLock<Vec<mpsc::Sender<Uplink>>> = LazyLock::new(|| {
+static WORKERS: LazyLock<Vec<mpsc::Sender<Report>>> = LazyLock::new(|| {
     let count = config::get().network.uplink_workers;
     if count > 0 {
         info!(count, "Starting uplink workers");
     }
     (0..count)
-        .map(|_| start_worker(|(region, id, frame)| uplink::deduplicate_uplink(region, id, frame)))
+        .map(|_| {
+            let worker = start_worker(|(region, id, frame)| async move {
+                if let Err(e) = uplink::process_uplink(region, &id, frame).await {
+                    error!(error = ?e, "Uplink processing failed");
+                }
+            });
+            start_registration(worker)
+        })
         .collect()
 });
 
-fn start_worker<F>(handle: impl Fn(Uplink) -> F + Send + 'static) -> mpsc::Sender<Uplink>
+fn start_registration(worker: mpsc::Sender<Collection>) -> mpsc::Sender<Report> {
+    let (tx, mut rx) = mpsc::channel::<Report>(1);
+    tokio::spawn(async move {
+        while let Some((region, id, frame)) = rx.recv().await {
+            // Register in arrival order so a later copy cannot win the lock
+            // and move this frame behind another frame from the same device.
+            match uplink::register_uplink(&id, frame).await {
+                Ok(Some(pending)) => {
+                    // Start collection immediately, even when the previous
+                    // frame is still being processed. Redis sets expire.
+                    let task =
+                        tokio::spawn(async move { Ok((region, id, pending.collect().await?)) });
+                    if worker.send(task).await.is_err() {
+                        error!("Uplink worker stopped");
+                        break;
+                    }
+                }
+                Ok(None) => (),
+                Err(e) => error!(error = ?e, "Uplink registration failed"),
+            }
+        }
+    });
+    tx
+}
+
+fn start_worker<F>(handle: impl Fn(Uplink) -> F + Send + 'static) -> mpsc::Sender<Collection>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let (tx, mut rx) = mpsc::channel(QUEUE_SIZE);
+    let (tx, mut rx) = mpsc::channel::<Collection>(QUEUE_SIZE);
     tokio::spawn(async move {
-        while let Some(item) = rx.recv().await {
-            // Isolate panics in individual uplinks without losing the worker.
-            if let Err(e) = tokio::spawn(handle(item)).await {
-                error!(error = %e, "Uplink task failed");
+        while let Some(task) = rx.recv().await {
+            // Await the handles in registration order, not completion order.
+            match task.await {
+                Ok(Ok(item)) => {
+                    if let Err(e) = tokio::spawn(handle(item)).await {
+                        error!(error = %e, "Uplink task failed");
+                    }
+                }
+                Ok(Err(e)) => error!(error = ?e, "Uplink collection failed"),
+                Err(e) => error!(error = %e, "Uplink collection task failed"),
             }
         }
     });
@@ -115,7 +156,9 @@ mod tests {
                 }
             }
         });
-        let item = |id| (CommonName::EU868, id, UplinkFrame::default());
+        let item = |id| {
+            tokio::spawn(async move { Ok((CommonName::EU868, id, UplinkFrameSet::default())) })
+        };
         worker.send(item("first".into())).await.unwrap();
         assert_eq!("first", events.recv().await.unwrap());
         for i in 0..QUEUE_SIZE {
@@ -128,5 +171,54 @@ mod tests {
         for i in 0..QUEUE_SIZE {
             assert_eq!(i.to_string(), events.recv().await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn interleaved_gateways_share_the_first_collection_slot() {
+        let _guard = crate::test::prepare().await;
+        let (tx, mut slots) = mpsc::channel(4);
+        let input = start_registration(tx);
+        for (counter, gateway) in [(1, "a"), (2, "a"), (1, "b"), (2, "b")] {
+            let frame = UplinkFrame {
+                phy_payload: vec![0x40, 4, 3, 2, 1, 0, counter, 0, 0, 0, 0, 0],
+                tx_info: Some(Default::default()),
+                rx_info: Some(chirpstack_api::gw::UplinkRxInfo {
+                    gateway_id: gateway.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            input
+                .send((CommonName::EU868, "eu868".into(), frame))
+                .await
+                .unwrap();
+        }
+        drop(input);
+        for counter in [1, 2] {
+            let (_, _, set) = slots.recv().await.unwrap().await.unwrap().unwrap();
+            assert_eq!(counter, set.phy_payload[6]);
+            let mut ids: Vec<_> = set.rx_info.iter().map(|r| r.gateway_id.as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, ["a", "b"]);
+        }
+        assert!(slots.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn full_mqtt_request_channel_does_not_block_downlinks() {
+        use super::super::{AsyncClient, MqttOptions, QoS, publish_downlink};
+        use std::time::Duration;
+        let (client, _event_loop) =
+            AsyncClient::new(MqttOptions::new("test", "localhost", 1883), 1);
+        let send = || publish_downlink(&client, "gw/down".into(), QoS::AtLeastOnce, vec![1], true);
+        send().await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(1), send())
+            .await
+            .expect("blocked waiting for the MQTT poll loop")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Could not enqueue gateway downlink")
+        );
     }
 }

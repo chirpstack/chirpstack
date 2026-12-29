@@ -320,7 +320,14 @@ impl GatewayBackend for MqttBackend<'_> {
         };
 
         info!(region_id = %self.region_config_id, gateway_id = %df.gateway_id, topic = %topic, json = json, "Sending downlink frame");
-        self.client.publish(topic, self.qos, false, b).await?;
+        publish_downlink(
+            &self.client,
+            topic,
+            self.qos,
+            b,
+            crate::config::get().network.uplink_workers > 0,
+        )
+        .await?;
         trace!("Message published");
 
         Ok(())
@@ -348,6 +355,25 @@ impl GatewayBackend for MqttBackend<'_> {
 
         Ok(())
     }
+}
+
+async fn publish_downlink(
+    client: &AsyncClient,
+    topic: String,
+    qos: QoS,
+    payload: Vec<u8>,
+    workers_enabled: bool,
+) -> Result<()> {
+    if workers_enabled {
+        // A full worker queue can block the same event loop that drains
+        // this client's request channel. Do not wait on it from a worker.
+        client
+            .try_publish(topic, qos, false, payload)
+            .map_err(|e| anyhow!("Could not enqueue gateway downlink: {e}"))?;
+    } else {
+        client.publish(topic, qos, false, payload).await?;
+    }
+    Ok(())
 }
 
 async fn message_callback(
