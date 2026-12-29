@@ -294,6 +294,18 @@ pub fn run() {
   # unable to respond to the device within its receive-window.
   get_downlink_data_delay="{{ network.get_downlink_data_delay }}"
 
+  # Experimental MQTT data uplink workers per process.
+  #
+  # Zero keeps the default concurrent processing. A positive value assigns
+  # each DevAddr to one worker. Collection windows overlap, then each
+  # worker processes collected frames in registration order. Multiple
+  # addresses can share a worker. Each worker has 128 collection slots.
+  # A full queue stalls MQTT polling. A restart can lose queued frames.
+  # With workers enabled, gateway downlinks fail immediately if the MQTT
+  # request queue is full. Backlogs can still cause missed receive windows.
+  # Ordering does not extend across ChirpStack instances.
+  uplink_workers={{ network.uplink_workers }}
+
   # Mac-commands disabled.
   mac_commands_disabled={{ network.mac_commands_disabled }}
 

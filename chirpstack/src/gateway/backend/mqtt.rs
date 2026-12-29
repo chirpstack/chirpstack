@@ -27,6 +27,8 @@ use crate::monitoring::prometheus;
 use crate::{downlink, uplink};
 use lrwn::region::CommonName;
 
+mod uplink_workers;
+
 #[derive(Clone, Hash, PartialEq, Eq, EncodeLabelSet, Debug)]
 struct EventLabels {
     event: String,
@@ -318,7 +320,14 @@ impl GatewayBackend for MqttBackend<'_> {
         };
 
         info!(region_id = %self.region_config_id, gateway_id = %df.gateway_id, topic = %topic, json = json, "Sending downlink frame");
-        self.client.publish(topic, self.qos, false, b).await?;
+        publish_downlink(
+            &self.client,
+            topic,
+            self.qos,
+            b,
+            crate::config::get().network.uplink_workers > 0,
+        )
+        .await?;
         trace!("Message published");
 
         Ok(())
@@ -348,6 +357,25 @@ impl GatewayBackend for MqttBackend<'_> {
     }
 }
 
+async fn publish_downlink(
+    client: &AsyncClient,
+    topic: String,
+    qos: QoS,
+    payload: Vec<u8>,
+    workers_enabled: bool,
+) -> Result<()> {
+    if workers_enabled {
+        // A full worker queue can block the same event loop that drains
+        // this client's request channel. Do not wait on it from a worker.
+        client
+            .try_publish(topic, qos, false, payload)
+            .map_err(|e| anyhow!("Could not enqueue gateway downlink: {e}"))?;
+    } else {
+        client.publish(topic, qos, false, payload).await?;
+    }
+    Ok(())
+}
+
 async fn message_callback(
     v4_migrate: bool,
     region_config_id: &str,
@@ -356,7 +384,7 @@ async fn message_callback(
 ) {
     let topic = String::from_utf8_lossy(&p.topic);
 
-    let err = || -> Result<()> {
+    let err = async {
         let json = payload_is_json(&p.payload);
 
         info!(
@@ -387,11 +415,8 @@ async fn message_callback(
                 rx_info.ns_time = Some(Utc::now().into());
             }
 
-            tokio::spawn(uplink::deduplicate_uplink(
-                region_common_name,
-                region_config_id.to_string(),
-                event,
-            ));
+            uplink_workers::dispatch(region_common_name, region_config_id.to_string(), event)
+                .await?;
         } else if topic.ends_with("/stats") {
             EVENT_COUNTER
                 .get_or_create(&EventLabels {
@@ -450,7 +475,8 @@ async fn message_callback(
         }
 
         Ok(())
-    }()
+    }
+    .await
     .err();
 
     if err.is_some() {

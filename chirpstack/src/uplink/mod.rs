@@ -10,7 +10,6 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prost::Message;
-use tokio::time::sleep;
 use tracing::{Instrument, Level, debug, error, info, span, trace, warn};
 use uuid::Uuid;
 
@@ -159,6 +158,40 @@ async fn _deduplicate_uplink(
     region_config_id: &str,
     event: gw::UplinkFrame,
 ) -> Result<()> {
+    if let Some(pending) = register_uplink(region_config_id, event).await? {
+        process_uplink(
+            region_common_name,
+            region_config_id,
+            pending.collect().await?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) struct PendingUplink {
+    key: String,
+    deadline: tokio::time::Instant,
+}
+
+impl PendingUplink {
+    pub(crate) async fn collect(self) -> Result<gw::UplinkFrameSet> {
+        trace!(
+            key = self.key.as_str(),
+            "Waiting for more uplink events to receive"
+        );
+        tokio::time::sleep_until(self.deadline).await;
+        trace!(key = self.key.as_str(), "Collecting received uplink events");
+        deduplicate_collect(&self.key).await
+    }
+}
+
+// Only the first report owns the collection window. Other gateways still
+// contribute their reception metadata to the same set.
+pub(crate) async fn register_uplink(
+    region_config_id: &str,
+    event: gw::UplinkFrame,
+) -> Result<Option<PendingUplink>> {
     let phy_str = hex::encode(&event.phy_payload);
     let tx_info_str = match &event.tx_info {
         Some(tx_info) => hex::encode(tx_info.encode_to_vec()),
@@ -193,20 +226,22 @@ async fn _deduplicate_uplink(
 
         DEDUPLICATE_LOCKED_COUNTER.inc();
 
-        return Ok(());
+        return Ok(None);
     }
 
     DEDUPLICATE_NO_LOCK_COUNTER.inc();
 
-    trace!(
-        key = key.as_str(),
-        "Waiting for more uplink events to receive"
-    );
-    sleep(dedup_delay).await;
+    Ok(Some(PendingUplink {
+        key,
+        deadline: tokio::time::Instant::now() + dedup_delay,
+    }))
+}
 
-    trace!(key = key.as_str(), "Collecting received uplink events");
-    let uplink = deduplicate_collect(&key).await?;
-
+pub(crate) async fn process_uplink(
+    region_common_name: CommonName,
+    region_config_id: &str,
+    uplink: gw::UplinkFrameSet,
+) -> Result<()> {
     let deduplication_id = Uuid::new_v4();
     let span = span!(Level::INFO, "up", deduplication_id = %deduplication_id);
     handle_uplink(
