@@ -36,18 +36,21 @@ fn start_registration(worker: mpsc::Sender<Collection>) -> mpsc::Sender<Report> 
     let (tx, mut rx) = mpsc::channel::<Report>(1);
     tokio::spawn(async move {
         while let Some((region, id, frame)) = rx.recv().await {
+            // Apply backpressure before opening a collection window. Once the
+            // lock is taken, keep registering gateway reports without waiting
+            // to enqueue the collection task for this frame.
+            let Ok(slot) = worker.reserve().await else {
+                error!("Uplink worker stopped");
+                break;
+            };
             // Register in arrival order so a later copy cannot win the lock
             // and move this frame behind another frame from the same device.
             match uplink::register_uplink(&id, frame).await {
                 Ok(Some(pending)) => {
-                    // Start collection immediately, even when the previous
-                    // frame is still being processed. Redis sets expire.
-                    let task =
-                        tokio::spawn(async move { Ok((region, id, pending.collect().await?)) });
-                    if worker.send(task).await.is_err() {
-                        error!("Uplink worker stopped");
-                        break;
-                    }
+                    // Collect on deadline even if processing is still busy.
+                    slot.send(tokio::spawn(async move {
+                        Ok((region, id, pending.collect().await?))
+                    }));
                 }
                 Ok(None) => (),
                 Err(e) => error!(error = ?e, "Uplink registration failed"),
@@ -177,6 +180,12 @@ mod tests {
     async fn interleaved_gateways_share_the_first_collection_slot() {
         let _guard = crate::test::prepare().await;
         let (tx, mut slots) = mpsc::channel(4);
+        // Start with a saturated worker. Neither frame should spend its
+        // collection window waiting for the first available queue slot.
+        let mut blockers = Vec::new();
+        for _ in 0..4 {
+            blockers.push(tx.clone().reserve_owned().await.unwrap());
+        }
         let input = start_registration(tx);
         for (counter, gateway) in [(1, "a"), (2, "a"), (1, "b"), (2, "b")] {
             let frame = UplinkFrame {
@@ -192,6 +201,10 @@ mod tests {
                 .send((CommonName::EU868, "eu868".into(), frame))
                 .await
                 .unwrap();
+            if counter == 1 && gateway == "a" {
+                tokio::time::sleep(config::get().network.deduplication_delay * 2).await;
+                blockers.clear();
+            }
         }
         drop(input);
         for counter in [1, 2] {
