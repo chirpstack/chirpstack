@@ -27,6 +27,8 @@ use crate::monitoring::prometheus;
 use crate::{downlink, uplink};
 use lrwn::region::CommonName;
 
+mod uplink_workers;
+
 #[derive(Clone, Hash, PartialEq, Eq, EncodeLabelSet, Debug)]
 struct EventLabels {
     event: String,
@@ -356,7 +358,7 @@ async fn message_callback(
 ) {
     let topic = String::from_utf8_lossy(&p.topic);
 
-    let err = || -> Result<()> {
+    let err = async {
         let json = payload_is_json(&p.payload);
 
         info!(
@@ -387,11 +389,8 @@ async fn message_callback(
                 rx_info.ns_time = Some(Utc::now().into());
             }
 
-            tokio::spawn(uplink::deduplicate_uplink(
-                region_common_name,
-                region_config_id.to_string(),
-                event,
-            ));
+            uplink_workers::dispatch(region_common_name, region_config_id.to_string(), event)
+                .await?;
         } else if topic.ends_with("/stats") {
             EVENT_COUNTER
                 .get_or_create(&EventLabels {
@@ -450,7 +449,8 @@ async fn message_callback(
         }
 
         Ok(())
-    }()
+    }
+    .await
     .err();
 
     if err.is_some() {

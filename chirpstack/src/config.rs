@@ -177,6 +177,7 @@ pub struct Network {
     pub deduplication_delay: Duration,
     #[serde(with = "humantime_serde")]
     pub get_downlink_data_delay: Duration,
+    pub uplink_workers: usize,
     pub mac_commands_disabled: bool,
     pub adr_plugins: Vec<String>,
     pub max_mac_command_error_count: u32,
@@ -193,6 +194,7 @@ impl Default for Network {
             device_session_ttl: Duration::from_secs(60 * 60 * 24 * 31),
             deduplication_delay: Duration::from_millis(200),
             get_downlink_data_delay: Duration::from_millis(100),
+            uplink_workers: 0,
             mac_commands_disabled: false,
             adr_plugins: vec![],
             max_mac_command_error_count: 1,
