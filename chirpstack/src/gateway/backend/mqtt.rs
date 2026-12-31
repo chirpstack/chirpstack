@@ -13,7 +13,7 @@ use prost::Message;
 use rand::RngExt;
 use rumqttc::Transport;
 use rumqttc::tokio_rustls::rustls;
-use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, Publish, SubscribeReasonCode};
+use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, Filter, Publish, SubscribeReasonCode};
 use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions, mqttbytes::QoS};
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -82,16 +82,11 @@ impl<'a> MqttBackend<'a> {
         let mut templates = Handlebars::new();
         templates.register_template_string(
             "command_topic",
-            if conf.command_topic.is_empty() {
-                let command_topic = "gateway/{{ gateway_id }}/command/{{ command }}".to_string();
-                if conf.topic_prefix.is_empty() {
-                    command_topic
-                } else {
-                    format!("{}/{}", conf.topic_prefix, command_topic)
-                }
-            } else {
-                conf.command_topic.clone()
-            },
+            Self::build_topic(
+                &conf.topic_prefix,
+                &conf.command_topic,
+                "gateway/{{ gateway_id }}/command/{{ command }}",
+            ),
         )?;
 
         // get client id, this will generate a random client_id when no client_id has been
@@ -174,30 +169,35 @@ impl<'a> MqttBackend<'a> {
             let client = b.client.clone();
             let qos = b.qos;
             let region_config_id = region_config_id.to_string();
-            let event_topic = if conf.event_topic.is_empty() {
-                let event_topic = "gateway/+/event/+".to_string();
-                if conf.topic_prefix.is_empty() {
-                    event_topic
-                } else {
-                    format!("{}/{}", conf.topic_prefix, event_topic)
-                }
-            } else {
-                conf.event_topic.clone()
-            };
+            let event_topic =
+                Self::build_topic(&conf.topic_prefix, &conf.event_topic, "gateway/+/event/+");
+            let state_topic = Self::build_topic(
+                &conf.topic_prefix,
+                &conf.state_topic,
+                "gateway/+/state/conn",
+            );
+            let sub_topics = [event_topic, state_topic];
             let share_name = conf.share_name.clone();
 
             async move {
                 while let Some(shared_sub_support) = subscribe_rx.recv().await {
-                    let event_topic = if shared_sub_support {
-                        format!("$share/{}/{}", share_name, event_topic)
-                    } else {
-                        event_topic.clone()
-                    };
+                    let sub_filters: Vec<Filter> = sub_topics
+                        .iter()
+                        .map(|t| Filter {
+                            path: if shared_sub_support {
+                                format!("$share/{}/{}", share_name, t)
+                            } else {
+                                t.to_string()
+                            },
+                            qos,
+                            ..Default::default()
+                        })
+                        .collect();
 
                     loop {
-                        info!(region_id = %region_config_id, event_topic = %event_topic, "Subscribing to gateway event topic");
-                        if let Err(e) = client.subscribe(&event_topic, qos).await {
-                            error!(region_id = %region_config_id, event_topic = %event_topic, error = %e, "MQTT subscribe error");
+                        info!(region_id = %region_config_id, "Subscribing to gateway topics");
+                        if let Err(e) = client.subscribe_many(sub_filters.clone()).await {
+                            error!(region_id = %region_config_id, error = %e, "MQTT subscribe error");
                         } else {
                             break;
                         }
@@ -293,6 +293,18 @@ impl<'a> MqttBackend<'a> {
                 command: command.to_string(),
             },
         )?)
+    }
+
+    fn build_topic(prefix: &str, conf_topic: &str, default_topic: &str) -> String {
+        if conf_topic.is_empty() {
+            if prefix.is_empty() {
+                default_topic.to_string()
+            } else {
+                format!("{}/{}", prefix, default_topic)
+            }
+        } else {
+            conf_topic.to_string()
+        }
     }
 }
 
@@ -445,6 +457,12 @@ async fn message_callback(
             };
 
             tokio::spawn(uplink::mesh::Mesh::handle(event));
+        } else if topic.ends_with("/state/conn") {
+            let state = match json {
+                true => serde_json::from_slice(&p.payload)?,
+                false => chirpstack_api::gw::ConnState::decode(p.payload.as_ref())?,
+            };
+            set_gateway_json(&state.gateway_id, json);
         } else {
             return Err(anyhow!("Unknown event type"));
         }
